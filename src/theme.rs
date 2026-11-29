@@ -1,0 +1,18 @@
+#![allow(dead_code)]
+
+use ratatui::style::Color;
+
+pub const BG: Color = Color::Rgb(0x0e, 0x11, 0x16);
+pub const FG: Color = Color::Rgb(0xd4, 0xd8, 0xde);
+pub const DIM: Color = Color::Rgb(0x8b, 0x93, 0xa1);
+pub const ACCENT: Color = Color::Rgb(0x5e, 0xc4, 0xd4);
+pub const BAR: Color = Color::Rgb(0x16, 0x1b, 0x22);
+pub const SELECTION: Color = Color::Rgb(0x1f, 0x2a, 0x38);
+pub const BORDER: Color = Color::Rgb(0x34, 0x3c, 0x4a);
+
+pub const OK: Color = Color::Rgb(0x79, 0xcc, 0x8a);
+pub const WARN: Color = Color::Rgb(0xe3, 0xbf, 0x5a);
+pub const ERR: Color = Color::Rgb(0xf0, 0x7c, 0x7c);
+
+pub const SWARM: Color = Color::Rgb(0xc9, 0xa3, 0xf0);
+pub const COMPOSE: Color = Color::Rgb(0x7f, 0xb6, 0xf5);
