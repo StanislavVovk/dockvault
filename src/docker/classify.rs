@@ -24,12 +24,35 @@ fn detect_origin(labels: &HashMap<String, String>) -> Origin {
 
 fn detect_engine(base: &str) -> Option<Engine> {
     match base {
-        "postgres" | "postgis" | "timescaledb" | "postgresql" => Some(Engine::Postgres),
-        "mysql" | "mariadb" => Some(Engine::MySql),
-        "mongo" => Some(Engine::MongoDb),
-        "redis" | "valkey" => Some(Engine::Redis),
+        "postgres" | "postgis" | "timescaledb" | "timescaledb-ha" | "postgresql" | "pgvector" => {
+            Some(Engine::Postgres)
+        }
+        "mysql" | "mysql-server" | "mariadb" | "percona-server" => Some(Engine::MySql),
+        "mongo" | "mongodb" | "mongodb-community-server" => Some(Engine::MongoDb),
+        "redis" | "valkey" | "redis-stack" | "redis-stack-server" | "keydb" => Some(Engine::Redis),
         "minio" => Some(Engine::MinIo),
         _ => None,
+    }
+}
+
+fn engine_from_name(name: &str) -> Option<Engine> {
+    name.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find_map(detect_engine)
+}
+
+fn detect_kind(image: &str, service: &str, item: &ContainerSummary) -> DataKind {
+    let by_image = detect_engine(image_base(image));
+    let by_name = || {
+        image
+            .starts_with("sha256:")
+            .then(|| engine_from_name(service))
+            .flatten()
+    };
+    match by_image.or_else(by_name) {
+        Some(engine) => DataKind::Engine(engine),
+        None if has_data_volume(item) => DataKind::Volumes,
+        None => DataKind::Stateless,
     }
 }
 
@@ -71,11 +94,11 @@ pub(crate) fn to_container_info(item: &ContainerSummary) -> ContainerInfo {
         .map(detect_origin)
         .unwrap_or(Origin::Standalone);
 
-    let kind = match detect_engine(image_base(&image)) {
-        Some(engine) => DataKind::Engine(engine),
-        None if has_data_volume(item) => DataKind::Volumes,
-        None => DataKind::Stateless,
+    let service = match &origin {
+        Origin::Compose { service, .. } | Origin::Swarm { service, .. } => service.as_str(),
+        Origin::Standalone => name.as_str(),
     };
+    let kind = detect_kind(&image, service, item);
 
     let mounts = item
         .mounts
@@ -134,6 +157,39 @@ mod tests {
         assert_eq!(detect_engine("minio"), Some(Engine::MinIo));
         assert_eq!(detect_engine("nginx"), None);
         assert_eq!(detect_engine("postgis"), Some(Engine::Postgres));
+        assert_eq!(
+            detect_engine(image_base("pgvector/pgvector:pg16")),
+            Some(Engine::Postgres)
+        );
+        assert_eq!(
+            detect_engine(image_base("redis/redis-stack-server:7")),
+            Some(Engine::Redis)
+        );
+    }
+
+    #[test]
+    fn unnamed_images_fall_back_to_the_service_name() {
+        let item = ContainerSummary::default();
+        assert!(matches!(
+            detect_kind("sha256:667495ca2ac3", "mate-cube-postgres", &item),
+            DataKind::Engine(Engine::Postgres)
+        ));
+        assert!(matches!(
+            detect_kind("sha256:0f16dc869bf2", "mate-cube-redis", &item),
+            DataKind::Engine(Engine::Redis)
+        ));
+        assert!(matches!(
+            detect_kind(
+                "prometheuscommunity/postgres-exporter",
+                "postgres-exporter",
+                &item
+            ),
+            DataKind::Stateless
+        ));
+        assert!(matches!(
+            detect_kind("sha256:abc", "radar-scripts-worker", &item),
+            DataKind::Stateless
+        ));
     }
 
     fn container_with_mount(typ: &str, rw: bool) -> ContainerSummary {

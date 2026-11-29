@@ -79,6 +79,36 @@ impl ContainerInfo {
     pub(crate) fn is_stateless(&self) -> bool {
         matches!(&self.kind, DataKind::Stateless)
     }
+
+    pub(crate) fn display_name(&self) -> String {
+        match &self.origin {
+            Origin::Compose { project, service } => format!("{project}/{service}"),
+            Origin::Swarm { service, .. } => service.clone(),
+            Origin::Standalone => self.name.clone(),
+        }
+    }
+
+    pub(crate) fn short_image(&self) -> String {
+        if let Some(hex) = self.image.strip_prefix("sha256:") {
+            return format!("sha256:{}", hex.get(..12).unwrap_or(hex));
+        }
+        let image = self.image.split('@').next().unwrap_or(&self.image);
+        let image = image.strip_prefix("docker.io/").unwrap_or(image);
+        let image = image.strip_prefix("library/").unwrap_or(image);
+        image.to_string()
+    }
+
+    pub(crate) fn sort_rank(&self) -> u8 {
+        match &self.kind {
+            DataKind::Engine(Engine::Postgres) => 0,
+            DataKind::Engine(Engine::MySql) => 1,
+            DataKind::Engine(Engine::MongoDb) => 2,
+            DataKind::Engine(Engine::Redis) => 3,
+            DataKind::Engine(Engine::MinIo) => 4,
+            DataKind::Volumes => 5,
+            DataKind::Stateless => 6,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -99,6 +129,11 @@ impl ContainerInfo {
             mounts,
             running,
         }
+    }
+
+    pub(crate) fn with_image(mut self, image: &str) -> ContainerInfo {
+        self.image = image.to_string();
+        self
     }
 }
 
@@ -264,6 +299,43 @@ mod tests {
             standalone.key(),
             ServiceKey::Standalone { name: "pg".into() }
         );
+    }
+
+    #[test]
+    fn short_names_for_the_table() {
+        let make = |name: &str, origin: Origin, image: &str| {
+            let mut c =
+                ContainerInfo::for_test(name, origin, DataKind::Stateless, Vec::new(), true);
+            c.image = image.to_string();
+            c
+        };
+        let swarm = make(
+            "mc_redis.1.4lruo8x3s94",
+            Origin::Swarm {
+                stack: Some("mc".into()),
+                service: "mc_redis".into(),
+            },
+            "redis:7-alpine@sha256:6ab0b6e7381779332f97b8ca76193e45b0",
+        );
+        assert_eq!(swarm.display_name(), "mc_redis");
+        assert_eq!(swarm.short_image(), "redis:7-alpine");
+
+        let unnamed = make(
+            "mate-cube-postgres",
+            Origin::Standalone,
+            "sha256:667495ca2ac33180ad3690178da1bf274f481d0c43849d4c1",
+        );
+        assert_eq!(unnamed.display_name(), "mate-cube-postgres");
+        assert_eq!(unnamed.short_image(), "sha256:667495ca2ac3");
+
+        let hub = make("x", Origin::Standalone, "docker.io/library/postgres:16");
+        assert_eq!(hub.short_image(), "postgres:16");
+        let other = make(
+            "y",
+            Origin::Standalone,
+            "pub.kiwitcms.eu/kiwitcms/kiwi:latest",
+        );
+        assert_eq!(other.short_image(), "pub.kiwitcms.eu/kiwitcms/kiwi:latest");
     }
 
     #[test]

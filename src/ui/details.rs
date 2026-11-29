@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 
 fn field(label: &'static str, value: String, style: Style) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("{label:<9}"), Style::new().fg(theme::DIM)),
+        Span::styled(format!("{label:<11}"), Style::new().fg(theme::DIM)),
         Span::styled(value, style),
     ])
 }
@@ -25,6 +25,11 @@ pub(super) fn render_details(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     let mut lines = vec![
+        field(
+            "Container",
+            format!("{} · {}", c.name(), c.id()),
+            Style::new().fg(theme::DIM),
+        ),
         field("Image", c.image().to_string(), Style::new()),
         field("Kind", c.kind_label().to_string(), Style::new()),
         field("Origin", origin_text(c), origin_style(c.origin())),
@@ -62,7 +67,7 @@ pub(super) fn render_details(frame: &mut Frame, area: Rect, app: &App) {
         }
     }
 
-    let block = Block::bordered().title(format!(" Details · {} ", c.name()));
+    let block = Block::bordered().title(format!(" Details · {} ", c.display_name()));
     let details = Paragraph::new(lines)
         .block(block)
         .wrap(Wrap { trim: false });

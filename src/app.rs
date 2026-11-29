@@ -1,6 +1,6 @@
 use crate::backup::preflight::{JobPreview, Preflight, Refreshed};
 use crate::backup::{self, CancelSender, Event, Failure, Job, Outcome};
-use crate::docker::{ContainerInfo, DockerStatus, ServiceKey};
+use crate::docker::{ContainerInfo, DataKind, DockerStatus, ServiceKey};
 use crate::ui;
 use bollard::Docker;
 use ratatui::crossterm::event::{self, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers};
@@ -302,11 +302,52 @@ impl RunState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum View {
+    Data,
+    WithVolumes,
+    All,
+}
+
+impl View {
+    fn next(self) -> View {
+        match self {
+            View::Data => View::WithVolumes,
+            View::WithVolumes => View::All,
+            View::All => View::Data,
+        }
+    }
+
+    fn shows(self, c: &ContainerInfo) -> bool {
+        match self {
+            View::Data => matches!(c.kind(), DataKind::Engine(_)),
+            View::WithVolumes => !c.is_stateless(),
+            View::All => true,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            View::Data => "databases & storage",
+            View::WithVolumes => "+ volumes",
+            View::All => "all",
+        }
+    }
+
+    pub(crate) fn next_hint(self) -> &'static str {
+        match self {
+            View::Data => "show volumes",
+            View::WithVolumes => "show all",
+            View::All => "databases only",
+        }
+    }
+}
+
 pub(crate) struct App {
     client: Docker,
     containers: Vec<ContainerInfo>,
     table_state: TableState,
-    show_all: bool,
+    view: View,
     show_details: bool,
     docker: DockerStatus,
     selected: HashSet<ServiceKey>,
@@ -323,7 +364,7 @@ impl App {
             client,
             containers,
             table_state: TableState::default(),
-            show_all: false,
+            view: View::Data,
             show_details: true,
             docker,
             selected: HashSet::new(),
@@ -343,15 +384,15 @@ impl App {
     }
 
     pub(crate) fn total(&self) -> usize {
-        self.containers.len()
+        self.services().len()
     }
 
     pub(crate) fn show_details(&self) -> bool {
         self.show_details
     }
 
-    pub(crate) fn show_all(&self) -> bool {
-        self.show_all
+    pub(crate) fn view(&self) -> View {
+        self.view
     }
 
     pub(crate) fn docker(&self) -> &DockerStatus {
@@ -378,10 +419,6 @@ impl App {
         self.run.as_ref()
     }
 
-    pub(crate) fn hidden_count(&self) -> usize {
-        self.containers.len() - self.visible().len()
-    }
-
     pub(crate) fn is_selected(&self, c: &ContainerInfo) -> bool {
         self.selected.contains(&c.key())
     }
@@ -396,10 +433,18 @@ impl App {
             .and_then(|i| self.visible().get(i).copied())
     }
 
+    fn services(&self) -> Vec<&ContainerInfo> {
+        let mut sorted: Vec<&ContainerInfo> = self.containers.iter().collect();
+        sorted.sort_by_cached_key(|c| (c.sort_rank(), c.display_name(), !c.is_running()));
+        let mut seen = HashSet::new();
+        sorted.retain(|c| seen.insert(c.key()));
+        sorted
+    }
+
     pub(crate) fn visible(&self) -> Vec<&ContainerInfo> {
-        self.containers
-            .iter()
-            .filter(|c| self.show_all || !c.is_stateless())
+        self.services()
+            .into_iter()
+            .filter(|c| self.view.shows(c))
             .collect()
     }
 
@@ -434,7 +479,7 @@ impl App {
     }
 
     fn toggle_all(&mut self) {
-        self.show_all = !self.show_all;
+        self.view = self.view.next();
         self.table_state
             .select((!self.visible().is_empty()).then_some(0));
     }
@@ -959,6 +1004,73 @@ mod tests {
         assert!(matches!(run.jobs[0].status, JobStatus::Waiting));
     }
 
+    #[tokio::test]
+    async fn views_dedupe_and_sort() {
+        use crate::docker::{Engine, MountInfo, MountKind, Origin};
+        let vol = || {
+            vec![MountInfo {
+                kind: MountKind::Volume { name: "v".into() },
+                destination: "/d".into(),
+                rw: true,
+            }]
+        };
+        let swarm_pg = |name: &str, running| {
+            ContainerInfo::for_test(
+                name,
+                Origin::Swarm {
+                    stack: Some("mc".into()),
+                    service: "mc_postgres".into(),
+                },
+                DataKind::Engine(Engine::Postgres),
+                Vec::new(),
+                running,
+            )
+        };
+        let containers = vec![
+            ContainerInfo::for_test(
+                "web",
+                Origin::Standalone,
+                DataKind::Stateless,
+                Vec::new(),
+                true,
+            ),
+            ContainerInfo::for_test(
+                "grafana",
+                Origin::Standalone,
+                DataKind::Volumes,
+                vol(),
+                true,
+            ),
+            ContainerInfo::for_test(
+                "cache",
+                Origin::Standalone,
+                DataKind::Engine(Engine::Redis),
+                Vec::new(),
+                true,
+            ),
+            swarm_pg("mc_postgres.1.old", false),
+            swarm_pg("mc_postgres.1.new", true),
+        ];
+        let client = Docker::connect_with_local_defaults().unwrap();
+        let status = DockerStatus {
+            version: "x".into(),
+            api: "x".into(),
+        };
+        let mut app = App::new(client, containers, status);
+
+        let names = |app: &App| -> Vec<String> {
+            app.visible().iter().map(|c| c.name().to_string()).collect()
+        };
+        assert_eq!(app.total(), 4);
+        assert_eq!(names(&app), vec!["mc_postgres.1.new", "cache"]);
+        app.toggle_all();
+        assert_eq!(names(&app), vec!["mc_postgres.1.new", "cache", "grafana"]);
+        app.toggle_all();
+        assert_eq!(app.visible().len(), 4);
+        app.toggle_all();
+        assert_eq!(app.view(), View::Data);
+    }
+
     #[test]
     fn cursor_wraps() {
         assert_eq!(step_cursor(2, 3, true), 0);
@@ -1061,5 +1173,133 @@ mod tests {
         let run = app.run_state().unwrap();
         assert_eq!(run.jobs.len(), 2);
         assert_eq!(run.ok_count() + run.cancelled_count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod screen_preview {
+    use super::*;
+    use crate::docker::{Engine, MountInfo, MountKind, Origin};
+
+    #[tokio::test]
+    #[ignore = "prints a preview of the select screen"]
+    async fn preview_select_screen() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let vol = || {
+            vec![MountInfo {
+                kind: MountKind::Volume { name: "v".into() },
+                destination: "/d".into(),
+                rw: true,
+            }]
+        };
+        let compose = |p: &str, s: &str| Origin::Compose {
+            project: p.into(),
+            service: s.into(),
+        };
+        let swarm = |st: Option<&str>, s: &str| Origin::Swarm {
+            stack: st.map(String::from),
+            service: s.into(),
+        };
+        let pg = DataKind::Engine(Engine::Postgres);
+        let mut cs = vec![
+            ContainerInfo::for_test(
+                "mc_redmine-db-1",
+                compose("mc_redmine", "db"),
+                pg,
+                Vec::new(),
+                true,
+            ),
+            ContainerInfo::for_test(
+                "mc_ai_pm-minio-1",
+                compose("mc_ai_pm", "minio"),
+                DataKind::Engine(Engine::MinIo),
+                Vec::new(),
+                true,
+            ),
+            ContainerInfo::for_test(
+                "mc_postgres.1.24nvispu",
+                swarm(Some("mc"), "mc_postgres"),
+                DataKind::Engine(Engine::Postgres),
+                Vec::new(),
+                true,
+            ),
+            ContainerInfo::for_test(
+                "dokploy-postgres.1.11s",
+                swarm(None, "dokploy-postgres"),
+                DataKind::Engine(Engine::Postgres),
+                Vec::new(),
+                true,
+            ),
+            ContainerInfo::for_test(
+                "mc_redis.1.4lruo8x3s94",
+                swarm(Some("mc"), "mc_redis"),
+                DataKind::Engine(Engine::Redis),
+                Vec::new(),
+                true,
+            ),
+            ContainerInfo::for_test(
+                "kiwi_db",
+                compose("kiwi", "db"),
+                DataKind::Engine(Engine::MySql),
+                Vec::new(),
+                true,
+            ),
+            ContainerInfo::for_test(
+                "mate-cube-postgres",
+                compose("mc_manager_system", "postgres"),
+                DataKind::Engine(Engine::Postgres),
+                Vec::new(),
+                true,
+            ),
+            ContainerInfo::for_test(
+                "mc_qa_agent-grafana-1",
+                compose("mc_qa_agent", "grafana"),
+                DataKind::Volumes,
+                vol(),
+                true,
+            ),
+            ContainerInfo::for_test(
+                "uptime-kuma",
+                compose("uptime-kuma", "uptime-kuma"),
+                DataKind::Volumes,
+                vol(),
+                true,
+            ),
+            ContainerInfo::for_test(
+                "portainer",
+                Origin::Standalone,
+                DataKind::Volumes,
+                vol(),
+                true,
+            ),
+        ];
+        let images = [
+            (
+                3,
+                "postgres:16@sha256:71e27bf60b70bded003791b5573f8b8083656",
+            ),
+            (
+                6,
+                "sha256:667495ca2ac33180ad3690178da1bf274f481d0c43849d4c1",
+            ),
+        ];
+        let cs: Vec<ContainerInfo> = cs
+            .drain(..)
+            .enumerate()
+            .map(|(i, c)| match images.iter().find(|(at, _)| *at == i) {
+                Some((_, image)) => c.with_image(image),
+                None => c,
+            })
+            .collect();
+        let client = Docker::connect_with_local_defaults().unwrap();
+        let status = DockerStatus {
+            version: "29.1.3".into(),
+            api: "1.52".into(),
+        };
+        let mut app = App::new(client, cs, status);
+        app.toggle_selected();
+        let mut terminal = Terminal::new(TestBackend::new(140, 16)).unwrap();
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        println!("{}", terminal.backend());
     }
 }

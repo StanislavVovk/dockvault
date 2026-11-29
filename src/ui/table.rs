@@ -8,8 +8,8 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::widgets::{Block, Cell, Row, Table};
 
-const COLUMNS: usize = 6;
-const HEADER: [&str; COLUMNS] = ["", "NAME", "KIND", "ORIGIN", "IMAGE", "ID"];
+const COLUMNS: usize = 5;
+const HEADER: [&str; COLUMNS] = ["", "SERVICE", "KIND", "ORIGIN", "IMAGE"];
 
 fn render_table(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows: Vec<Row> = app
@@ -21,11 +21,10 @@ fn render_table(frame: &mut Frame, area: Rect, app: &mut App) {
     let header = Row::new(HEADER).style(Style::new().bold().fg(theme::DIM));
     let width: [Constraint; COLUMNS] = [
         Constraint::Length(3),
-        Constraint::Length(22),
-        Constraint::Length(10),
-        Constraint::Length(28),
+        Constraint::Length(34),
+        Constraint::Length(9),
+        Constraint::Length(11),
         Constraint::Fill(1),
-        Constraint::Length(12),
     ];
 
     let table = Table::new(rows, width)
@@ -71,19 +70,27 @@ pub(super) fn origin_text(c: &ContainerInfo) -> String {
     }
 }
 
+fn origin_short(c: &ContainerInfo) -> String {
+    match c.origin() {
+        Origin::Compose { .. } => "compose",
+        Origin::Swarm { .. } => "swarm",
+        Origin::Standalone => "standalone",
+    }
+    .to_string()
+}
+
 fn cells(c: &ContainerInfo, selected: bool) -> [String; COLUMNS] {
     [
         if selected { "[x]" } else { "[ ]" }.to_string(),
-        c.name().to_string(),
+        c.display_name(),
         c.kind_label().to_string(),
-        origin_text(c),
-        c.image().to_string(),
-        c.id().to_string(),
+        origin_short(c),
+        c.short_image(),
     ]
 }
 
 fn container_row(c: &ContainerInfo, selected: bool) -> Row<'static> {
-    let [check, name, kind, origin, image, id] = cells(c, selected);
+    let [check, name, kind, origin, image] = cells(c, selected);
     let check_style = if selected {
         Style::new().fg(theme::ACCENT).bold()
     } else {
@@ -98,7 +105,6 @@ fn container_row(c: &ContainerInfo, selected: bool) -> Row<'static> {
             Style::new()
         }),
         Cell::new(origin).style(origin_style(c.origin())),
-        Cell::new(image),
-        Cell::new(id).style(Style::new().fg(theme::DIM)),
+        Cell::new(image).style(Style::new().fg(theme::DIM)),
     ])
 }

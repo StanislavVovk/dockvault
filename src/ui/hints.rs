@@ -30,7 +30,7 @@ pub(super) fn render_hints(
                 hint("↑↓", "move"),
                 hint("space", "select"),
                 hint("enter", "back up"),
-                hint("a", "show all"),
+                hint("a", app.view().next_hint()),
                 hint("d", details),
                 hint("q", "quit"),
             ]

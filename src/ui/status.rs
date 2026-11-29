@@ -13,15 +13,12 @@ pub(super) fn render_status(
     app: &App,
     details_visibility: DetailsVisibility,
 ) {
-    let count = if app.show_all() {
-        format!("{} containers", app.total())
-    } else {
-        format!(
-            "{} containers · hidden {}",
-            app.visible().len(),
-            app.hidden_count()
-        )
-    };
+    let count = format!(
+        "{} of {} services · {}",
+        app.visible().len(),
+        app.total(),
+        app.view().label()
+    );
 
     let (details, details_style) = match details_visibility {
         DetailsVisibility::Visible => ("", Style::new().fg(theme::DIM).bold()),
