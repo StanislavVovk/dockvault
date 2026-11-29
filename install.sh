@@ -26,7 +26,8 @@ usage: ./install.sh [options]
 
   --from-source           build with cargo instead of downloading a release
   --install-rust          install Rust with rustup if cargo is missing
-  --version TAG           release tag to download (default: latest)
+  --version TAG           release tag to download (default: latest);
+                          public repo: curl/wget, private repo: gh
   --bin-dir DIR           where to put the binary (default: ~/.local/bin)
   --system                install into /usr/local/bin for all users (uses sudo)
   --no-path               do not touch shell config files
@@ -104,28 +105,56 @@ repo_slug() {
     esac
 }
 
+fetch() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$2" "$1"
+    else
+        warn "neither curl nor wget is installed"
+        return 1
+    fi
+}
+
 download_release() {
     slug=$(repo_slug)
-    [ -n "$ARCH" ] || return 1
-    [ -n "$slug" ] || return 1
-    command -v gh >/dev/null 2>&1 || return 1
-    gh auth status >/dev/null 2>&1 || {
-        warn "gh is not logged in (run: gh auth login), building from source"
+    [ -n "$ARCH" ] || {
+        warn "no prebuilt binary for $(uname -m), building from source"
         return 1
     }
-
+    [ -n "$slug" ] || {
+        warn "this folder is not a GitHub clone (no github.com origin), building from source"
+        return 1
+    }
     asset="$APP-$ARCH-unknown-linux-musl.tar.gz"
     TMP=$(mktemp -d)
-    if [ "$VERSION" = latest ]; then
-        set -- --repo "$slug"
+    no_release="no release with $asset in $slug yet (push a v* tag and wait for GitHub Actions), building from source"
+
+    if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+        if [ "$VERSION" = latest ]; then
+            set -- --repo "$slug"
+        else
+            set -- "$VERSION" --repo "$slug"
+        fi
+        say "downloading $asset ($VERSION) from $slug with gh"
+        gh release download "$@" --pattern "$asset" --pattern "$asset.sha256" --dir "$TMP" 2>/dev/null || {
+            warn "$no_release"
+            return 1
+        }
     else
-        set -- "$VERSION" --repo "$slug"
+        if [ "$VERSION" = latest ]; then
+            base="https://github.com/$slug/releases/latest/download"
+        else
+            base="https://github.com/$slug/releases/download/$VERSION"
+        fi
+        say "downloading $asset ($VERSION) from github.com/$slug"
+        if fetch "$base/$asset" "$TMP/$asset" && fetch "$base/$asset.sha256" "$TMP/$asset.sha256"; then
+            :
+        else
+            warn "$no_release (a private repo needs: gh auth login)"
+            return 1
+        fi
     fi
-    say "downloading $asset ($VERSION) from $slug"
-    gh release download "$@" --pattern "$asset" --pattern "$asset.sha256" --dir "$TMP" 2>/dev/null || {
-        warn "no release found, building from source"
-        return 1
-    }
     if command -v sha256sum >/dev/null 2>&1; then
         (cd "$TMP" && sha256sum -c "$asset.sha256" >/dev/null) || die "checksum mismatch for $asset"
     fi
