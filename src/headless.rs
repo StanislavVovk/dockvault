@@ -1,14 +1,14 @@
 use crate::backup::preflight::{self, Level};
-use crate::backup::{self, Event, Failure, Job, retention};
+use crate::backup::{self, Event, Failure, Job, offsite, retention};
 use crate::docker::{ContainerInfo, ServiceKey, get_containers};
+use crate::notify::{self, Summary};
 use anyhow::{Context, bail};
 use bollard::Docker;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use tokio::signal::unix::SignalKind;
 
-pub(crate) const USAGE: &str =
-    "usage: infra-checker backup --dest <dir> [--keep-days N] [--skip-preflight] <service>...";
+pub(crate) const USAGE: &str = "usage: dockvault backup --dest <dir> [--keep-days N] [--jobs N] [--with-binds] [--skip-preflight] <service>...";
 
 #[derive(Debug)]
 struct Args {
@@ -16,29 +16,62 @@ struct Args {
     names: Vec<String>,
     skip_preflight: bool,
     keep_days: u32,
+    with_binds: bool,
+    jobs: usize,
 }
 
 fn parse_args(args: &[String]) -> anyhow::Result<Args> {
     let mut dest = None;
     let mut names = Vec::new();
     let mut skip_preflight = false;
-    let mut keep_days = 0;
+    let mut with_binds = false;
+    let mut jobs = None;
+    let mut keep_days = None;
+    let mut profile = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--dest" => dest = Some(PathBuf::from(iter.next().context(USAGE)?)),
             "--skip-preflight" => skip_preflight = true,
+            "--with-binds" => with_binds = true,
+            "--jobs" | "-j" => {
+                let value = iter.next().context(USAGE)?;
+                jobs = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| (1..=crate::config::MAX_JOBS).contains(n))
+                        .with_context(|| format!("--jobs must be 1..16, got `{value}`"))?,
+                );
+            }
+            "--profile" => profile = Some(iter.next().context(USAGE)?.clone()),
             "--keep-days" => {
                 let value = iter.next().context(USAGE)?;
-                keep_days = value
-                    .parse()
-                    .with_context(|| format!("--keep-days must be a number, got `{value}`"))?;
+                keep_days = Some(
+                    value
+                        .parse()
+                        .with_context(|| format!("--keep-days must be a number, got `{value}`"))?,
+                );
             }
             flag if flag.starts_with("--") => bail!("unknown option `{flag}`\n{USAGE}"),
             name => names.push(name.to_string()),
         }
     }
-    let dest = dest.context(USAGE)?;
+    if let Some(name) = profile {
+        let config = crate::config::load()?;
+        let profile = config
+            .profiles
+            .get(&name)
+            .with_context(|| format!("profile `{name}` is not in the config"))?;
+        if names.is_empty() {
+            names = profile.services.clone();
+        }
+        dest = dest.or_else(|| profile.dest.clone());
+        keep_days = keep_days.or(profile.keep_days);
+        with_binds = with_binds || profile.with_binds;
+        jobs = jobs.or(profile.jobs);
+    }
+    let dest = std::path::absolute(dest.context(USAGE)?).context("bad --dest")?;
     if names.is_empty() {
         bail!(USAGE);
     }
@@ -46,7 +79,9 @@ fn parse_args(args: &[String]) -> anyhow::Result<Args> {
         dest,
         names,
         skip_preflight,
-        keep_days,
+        keep_days: keep_days.unwrap_or(0),
+        with_binds,
+        jobs: jobs.unwrap_or(1),
     })
 }
 
@@ -71,7 +106,7 @@ async fn checked_jobs(
     client: &Docker,
     jobs: Vec<Job>,
     dest: &Path,
-    skipped: &mut usize,
+    summary: &mut Summary,
 ) -> anyhow::Result<Vec<Job>> {
     let checked = preflight::run(client.clone(), jobs, dest.to_path_buf()).await;
     for check in &checked.checks {
@@ -95,7 +130,19 @@ async fn checked_jobs(
             }
         }
         if item.preview.level() == Level::Fail {
-            *skipped += 1;
+            summary.skipped += 1;
+            let reasons: Vec<&str> = item
+                .preview
+                .checks
+                .iter()
+                .filter(|c| c.level == Level::Fail)
+                .map(|c| c.text.as_str())
+                .collect();
+            summary.lines.push(format!(
+                "{}: skipped, {}",
+                item.job.folder,
+                reasons.join("; ")
+            ));
             eprintln!("[{}] ✗ skipped: preflight failed", item.job.folder);
         } else {
             ready.push(item.job);
@@ -106,31 +153,61 @@ async fn checked_jobs(
 
 pub(crate) async fn run(client: Docker, args: &[String]) -> anyhow::Result<()> {
     let args = parse_args(args)?;
+    let config = crate::config::load()?;
+    let mut summary = Summary::default();
+    let result = run_backup(client, args, &config.offsite, &mut summary).await;
+    if let Err(e) = &result
+        && summary.success()
+    {
+        summary.fatal = Some(format!("{e:#}"));
+    }
+    notify::send(&config.notify, &summary).await;
+    result
+}
 
+async fn run_backup(
+    client: Docker,
+    args: Args,
+    offsite: &[crate::config::OffsiteTarget],
+    summary: &mut Summary,
+) -> anyhow::Result<()> {
     let containers = get_containers(&client).await?;
     let (selected, missing) = resolve(&containers, &args.names);
     for name in &missing {
         eprintln!("[{name}] ✗ skipped: service or container not found");
+        summary.skipped += 1;
+        summary.lines.push(format!("{name}: not found"));
     }
-    let mut skipped = missing.len();
 
     let mut jobs = backup::plan(&containers, &selected);
+    if args.with_binds {
+        backup::add_binds(&mut jobs, &containers);
+    }
     let dest = args.dest;
     std::fs::create_dir_all(&dest).with_context(|| format!("cannot create {}", dest.display()))?;
 
     if !args.skip_preflight && !jobs.is_empty() {
-        jobs = checked_jobs(&client, jobs, &dest, &mut skipped).await?;
+        jobs = checked_jobs(&client, jobs, &dest, summary).await?;
     }
     if jobs.is_empty() {
-        bail!("nothing to back up: {skipped} service(s) skipped");
+        bail!("nothing to back up: {} service(s) skipped", summary.skipped);
     }
 
     let names: Vec<String> = jobs.iter().map(|j| j.folder.clone()).collect();
     let mut dirs: Vec<Option<PathBuf>> = vec![None; names.len()];
     let mut ok_jobs: Vec<usize> = Vec::new();
+    let mut uploadable: Vec<usize> = Vec::new();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = backup::cancel_channel();
-    let task = tokio::spawn(backup::run(client, jobs, dest.clone(), tx, cancel_rx));
+    let docker = client.clone();
+    let task = tokio::spawn(backup::run(
+        client,
+        jobs,
+        dest.clone(),
+        tx,
+        cancel_rx,
+        args.jobs,
+    ));
 
     let name = |job: usize| names.get(job).map_or("?", String::as_str);
     let mut done = 0;
@@ -146,13 +223,19 @@ pub(crate) async fn run(client: Docker, args: &[String]) -> anyhow::Result<()> {
     loop {
         let event = tokio::select! {
             event = rx.recv() => event,
-            _ = interrupt.recv(), if !interrupt_seen => {
+            _ = interrupt.recv() => {
+                if interrupt_seen {
+                    stop_now(&docker).await;
+                }
                 interrupt_seen = true;
-                eprintln!("interrupted, cancelling and cleaning up…");
+                eprintln!("interrupted, cancelling and cleaning up… (press ctrl+c again to stop now)");
                 let _ = cancel_tx.send(true);
                 continue;
             }
-            _ = terminate.recv(), if !interrupt_seen => {
+            _ = terminate.recv() => {
+                if interrupt_seen {
+                    stop_now(&docker).await;
+                }
                 interrupt_seen = true;
                 eprintln!("terminated, cancelling and cleaning up…");
                 let _ = cancel_tx.send(true);
@@ -179,6 +262,7 @@ pub(crate) async fn run(client: Docker, args: &[String]) -> anyhow::Result<()> {
                 match result {
                     Ok(outcome) if outcome.warnings.is_empty() => {
                         ok_jobs.push(job);
+                        uploadable.push(job);
                         println!(
                             "[{}] ✓ ok, {}",
                             name(job),
@@ -187,6 +271,12 @@ pub(crate) async fn run(client: Docker, args: &[String]) -> anyhow::Result<()> {
                     }
                     Ok(outcome) => {
                         partial += 1;
+                        uploadable.push(job);
+                        summary.lines.push(format!(
+                            "{}: partial, {}",
+                            name(job),
+                            outcome.warnings.join("; ")
+                        ));
                         eprintln!(
                             "[{}] ! partial, {}",
                             name(job),
@@ -195,10 +285,12 @@ pub(crate) async fn run(client: Docker, args: &[String]) -> anyhow::Result<()> {
                     }
                     Err(Failure::Cancelled) => {
                         cancelled += 1;
+                        summary.lines.push(format!("{}: cancelled", name(job)));
                         eprintln!("[{}] ⊘ cancelled", name(job));
                     }
                     Err(e) => {
                         failed += 1;
+                        summary.lines.push(format!("{}: failed, {e}", name(job)));
                         eprintln!("[{}] ✗ failed: {e}", name(job));
                     }
                 }
@@ -210,6 +302,10 @@ pub(crate) async fn run(client: Docker, args: &[String]) -> anyhow::Result<()> {
         }
     }
 
+    summary.ok = ok_jobs.len();
+    summary.failed = failed;
+    summary.partial = partial;
+    summary.cancelled = cancelled;
     if let Err(e) = task.await {
         bail!("backup task crashed: {e}");
     }
@@ -229,6 +325,9 @@ pub(crate) async fn run(client: Docker, args: &[String]) -> anyhow::Result<()> {
                 }
                 Err(e) => {
                     prune_errors += 1;
+                    summary
+                        .lines
+                        .push(format!("{}: cannot remove old backups, {e:#}", name(job)));
                     eprintln!("[{}] ! cannot remove old backups: {e:#}", name(job));
                 }
             }
@@ -244,10 +343,56 @@ pub(crate) async fn run(client: Docker, args: &[String]) -> anyhow::Result<()> {
     if cancelled > 0 {
         bail!("cancelled: {cancelled} service(s) not backed up");
     }
-    if failed > 0 || partial > 0 || skipped > 0 || prune_errors > 0 {
+    if prune_errors > 0 && summary.success() {
+        summary.failed += prune_errors;
+    }
+
+    if !interrupt_seen && !offsite.is_empty() {
+        let uploads: Vec<offsite::Upload> = uploadable
+            .iter()
+            .filter_map(|&job| {
+                Some(offsite::Upload {
+                    dir: dirs.get(job)?.clone()?,
+                    folder: name(job).to_string(),
+                })
+            })
+            .collect();
+        let uploader = if crate::target::is_remote() && !uploads.is_empty() {
+            match crate::target::local().await {
+                Ok(local) => Some(local),
+                Err(e) => {
+                    eprintln!("[offsite] ✗ {e:#}");
+                    summary.failed += 1;
+                    summary.lines.push(format!("off-site copy skipped: {e:#}"));
+                    None
+                }
+            }
+        } else {
+            Some(docker.clone())
+        };
+        if let Some(uploader) = uploader.filter(|_| !uploads.is_empty()) {
+            for target in offsite {
+                let log = |m: String| {
+                    if m.starts_with('!') {
+                        eprintln!("[offsite] {m}");
+                    } else {
+                        println!("[offsite] {m}");
+                    }
+                };
+                if let Err(e) = offsite::upload(&uploader, target, &dest, &uploads, log).await {
+                    eprintln!("[offsite] ✗ {}: {e:#}", target.name);
+                    summary.failed += 1;
+                    summary
+                        .lines
+                        .push(format!("offsite {}: {e:#}", target.name));
+                }
+            }
+        }
+    }
+    if !summary.success() {
         bail!(
-            "{} ok, {failed} failed, {partial} partial, {skipped} skipped{}",
-            ok_jobs.len(),
+            "{}{}",
+            summary.headline(),
             if prune_errors > 0 {
                 format!(", {prune_errors} cleanup error(s)")
             } else {
@@ -255,6 +400,202 @@ pub(crate) async fn run(client: Docker, args: &[String]) -> anyhow::Result<()> {
             }
         );
     }
+    Ok(())
+}
+
+pub(crate) const VERIFY_USAGE: &str =
+    "usage: dockvault verify [--latest] [--notify] <backup folder or destination>...";
+
+fn split_flags<'a>(
+    args: &'a [String],
+    known: &[&str],
+    usage: &str,
+) -> anyhow::Result<(Vec<&'a str>, Vec<&'a String>)> {
+    let mut flags = Vec::new();
+    let mut paths = Vec::new();
+    for arg in args {
+        if arg.starts_with("--") {
+            if !known.contains(&arg.as_str()) {
+                bail!("unknown option `{arg}`\n{usage}");
+            }
+            flags.push(arg.as_str());
+        } else {
+            paths.push(arg);
+        }
+    }
+    Ok((flags, paths))
+}
+
+pub(crate) async fn verify(args: &[String]) -> anyhow::Result<()> {
+    let (flags, paths) = split_flags(args, &["--latest", "--notify"], VERIFY_USAGE)?;
+    let latest = flags.contains(&"--latest");
+    if paths.is_empty() {
+        bail!(VERIFY_USAGE);
+    }
+    let result = verify_paths(&paths, latest);
+    if flags.contains(&"--notify") {
+        let mut summary = Summary::default();
+        match &result {
+            Ok(n) => summary.ok = *n,
+            Err(e) => {
+                summary.failed = 1;
+                summary.lines.push(format!("verify: {e:#}"));
+            }
+        }
+        let config = crate::config::load()?;
+        notify::send_problems(&config.notify, &summary).await;
+    }
+    result.map(|_| ())
+}
+
+fn verify_paths(paths: &[&String], latest: bool) -> anyhow::Result<usize> {
+    let mut checked = 0;
+    let mut bad = 0;
+    for path in paths {
+        for dir in backup::verify::backup_dirs(std::path::Path::new(path), latest)? {
+            let report = backup::verify::verify_dir(&dir);
+            checked += 1;
+            if report.ok() {
+                println!(
+                    "✓ {} ({} file(s), {})",
+                    dir.display(),
+                    report.files,
+                    backup::human_bytes(report.bytes)
+                );
+            } else {
+                bad += 1;
+                eprintln!("✗ {}", dir.display());
+                for problem in &report.problems {
+                    eprintln!("    {problem}");
+                }
+            }
+        }
+    }
+    if checked == 0 {
+        bail!("no backups found (folders with manifest.json)");
+    }
+    if bad > 0 {
+        bail!("{bad} of {checked} backup(s) failed verification");
+    }
+    println!("all {checked} backup(s) verified");
+    Ok(checked)
+}
+
+async fn stop_now(docker: &Docker) -> ! {
+    eprintln!("stopping now: removing helper containers, unfinished folders stay as *.partial");
+    backup::helper::remove_own_helpers(docker).await;
+    std::process::exit(130);
+}
+
+pub(crate) const RESTORE_USAGE: &str =
+    "usage: dockvault restore <backup folder> [--into <container>] [--with-users] [--yes]";
+pub(crate) const TEST_RESTORE_USAGE: &str =
+    "usage: dockvault test-restore [--latest] <backup folder or destination>...";
+
+fn confirm(question: &str) -> bool {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut answer);
+    matches!(answer.trim(), "y" | "Y" | "yes")
+}
+
+pub(crate) async fn restore(client: Docker, args: &[String]) -> anyhow::Result<()> {
+    let mut dir = None;
+    let mut into = None;
+    let mut yes = false;
+    let mut with_users = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--into" => into = Some(iter.next().context(RESTORE_USAGE)?.clone()),
+            "--yes" | "-y" => yes = true,
+            "--with-users" => with_users = true,
+            flag if flag.starts_with("--") => bail!("unknown option `{flag}`\n{RESTORE_USAGE}"),
+            path => dir = Some(PathBuf::from(path)),
+        }
+    }
+    let dir = dir.context(RESTORE_USAGE)?;
+    let manifest = backup::verify::read_manifest(&dir)?;
+    let container = into.unwrap_or_else(|| manifest.container.clone());
+    for line in backup::restore::describe(&dir, &manifest, &container) {
+        println!("{line}");
+    }
+    if !yes && !confirm("This overwrites live data. Continue?") {
+        bail!("not restored: confirm interactively or pass --yes");
+    }
+    let warnings =
+        backup::restore::restore(&client, &dir, &container, with_users, |m| println!("{m}"))
+            .await?;
+    if warnings.is_empty() {
+        println!("✓ restored");
+    } else {
+        println!(
+            "! restored with {} warning(s), check the lines marked ! above",
+            warnings.len()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) async fn test_restore(client: Docker, args: &[String]) -> anyhow::Result<()> {
+    let (flags, paths) = split_flags(args, &["--latest"], TEST_RESTORE_USAGE)?;
+    let latest = flags.contains(&"--latest");
+    if paths.is_empty() {
+        bail!(TEST_RESTORE_USAGE);
+    }
+    let config = crate::config::load()?;
+    let mut summary = Summary::default();
+    for path in paths {
+        for dir in backup::verify::backup_dirs(std::path::Path::new(path), latest)? {
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            println!("== {name}");
+            match backup::restore::test_restore(&client, &dir, |m| println!("   {m}")).await {
+                Ok(backup::restore::Tested::Restored(lines)) => {
+                    let warned = lines.iter().any(|l| l.starts_with("warning: "));
+                    if warned {
+                        summary.partial += 1;
+                        summary
+                            .lines
+                            .push(format!("{name}: test restore had warnings"));
+                    } else {
+                        summary.ok += 1;
+                    }
+                    for line in lines {
+                        let mark = if line.starts_with("warning: ") {
+                            "!"
+                        } else {
+                            "✓"
+                        };
+                        println!("   {mark} {line}");
+                    }
+                }
+                Ok(backup::restore::Tested::Checked(line)) => {
+                    summary.checked += 1;
+                    println!("   · {line}");
+                }
+                Err(e) => {
+                    summary.failed += 1;
+                    summary
+                        .lines
+                        .push(format!("{name}: test restore failed, {e:#}"));
+                    eprintln!("   ✗ {e:#}");
+                }
+            }
+        }
+    }
+    notify::send_problems(&config.notify, &summary).await;
+    if !summary.success() {
+        bail!("{}", summary.headline());
+    }
+    println!("{}", summary.headline());
     Ok(())
 }
 

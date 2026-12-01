@@ -40,7 +40,10 @@ pub(super) fn render_status(
         Span::styled(count, Style::new().fg(theme::DIM)),
         Span::styled(details, details_style),
         Span::styled(
-            format!("  ·  step {}/5", app.screen().step()),
+            match app.screen().step() {
+                0 => "  ·  history".to_string(),
+                step => format!("  ·  step {step}/5"),
+            },
             Style::new().fg(theme::DIM),
         ),
     ]);
@@ -53,11 +56,12 @@ pub(super) fn render_status(
     .areas(area);
 
     let left = Line::from(vec![
-        Span::styled("docker saver", Style::new().fg(theme::ACCENT).bold()),
+        Span::styled("dockvault", Style::new().fg(theme::ACCENT).bold()),
         Span::styled(
             format!(
-                "  v{} · host: local · Docker {} (API {})",
+                "  v{} · host: {} · Docker {} (API {})",
                 env!("CARGO_PKG_VERSION"),
+                crate::target::label(),
                 app.docker().version,
                 app.docker().api,
             ),

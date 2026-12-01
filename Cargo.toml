@@ -1,17 +1,23 @@
 [package]
-name = "infra-checker"
-version = "0.1.0"
+name = "dockvault"
+version = "0.6.0"
+description = "Back up Docker Compose, Swarm and standalone services from a TUI or cron"
+repository = "https://github.com/StanislavVovk/dockvault"
+license = "MIT"
 edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
-bollard = "0.21.1"
+bollard = { version = "0.21.1", features = ["ssh"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 ratatui = "0.30.2"
 chrono = "0.4.45"
 futures-util = "0.3.34"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 rustix = { version = "1.1.6", features = ["fs"] }
+sha2 = "0.10.9"
+flate2 = "1.1.10"
+toml = "1.1.6"

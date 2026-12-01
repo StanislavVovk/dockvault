@@ -16,6 +16,7 @@ use ratatui::widgets::Block;
 mod destination;
 mod details;
 mod hints;
+mod history;
 mod progress;
 mod review;
 mod status;
@@ -69,6 +70,7 @@ pub(crate) fn render(frame: &mut Frame, app: &mut App) {
         Screen::Review => render_review(frame, body_area, app),
         Screen::Progress => render_progress(frame, body_area, app),
         Screen::Summary => render_summary(frame, body_area, app),
+        Screen::History => history::render_history(frame, body_area, app),
     }
     render_hints(frame, hints_area, app, visibility);
 }

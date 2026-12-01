@@ -1,9 +1,10 @@
 #!/bin/sh
 set -eu
 
-APP=infra-checker
+APP=dockvault
+OLD_APP=infra-checker
 REPO_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-BIN_DIR="${INFRA_CHECKER_BIN_DIR:-$HOME/.local/bin}"
+BIN_DIR="${DOCKVAULT_BIN_DIR:-${INFRA_CHECKER_BIN_DIR:-$HOME/.local/bin}}"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/$APP"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/$APP"
 MARKER="# added by $APP install.sh"
@@ -157,6 +158,10 @@ download_release() {
     fi
     if command -v sha256sum >/dev/null 2>&1; then
         (cd "$TMP" && sha256sum -c "$asset.sha256" >/dev/null) || die "checksum mismatch for $asset"
+    elif command -v shasum >/dev/null 2>&1; then
+        (cd "$TMP" && shasum -a 256 -c "$asset.sha256" >/dev/null) || die "checksum mismatch for $asset"
+    else
+        die "cannot check the download: install sha256sum (coreutils) or use --from-source"
     fi
     tar -xzf "$TMP/$asset" -C "$TMP"
     put_binary "$TMP/$APP"
@@ -201,7 +206,7 @@ add_line_once() {
     line=$2
     mkdir -p "$(dirname -- "$file")"
     touch "$file"
-    if grep -qF -- "$MARKER" "$file"; then
+    if grep -qF -- "$MARKER" "$file" || grep -qF -- "# added by $OLD_APP install.sh" "$file"; then
         return 1
     fi
     printf '\n%s\n%s\n' "$MARKER" "$line" >>"$file"
@@ -246,6 +251,9 @@ install_schedule() {
     case "$KEEP_DAYS" in
     '' | *[!0-9]*) die "--keep-days must be a number" ;;
     esac
+    case "$DEST$SERVICES" in
+    *"'"*) die "--dest and --services must not contain a single quote" ;;
+    esac
 
     mkdir -p "$CONFIG_DIR" "$STATE_DIR"
     (
@@ -260,6 +268,7 @@ install_schedule() {
     nightly_dir="$HOME/.local/bin"
     mkdir -p "$nightly_dir"
     nightly="$nightly_dir/$APP-nightly"
+    remove_old_schedule
     cat >"$nightly" <<EOF
 #!/bin/sh
 set -eu
@@ -269,6 +278,10 @@ exec >>"$STATE_DIR/nightly.log" 2>&1
 echo "=== \$(date '+%F %T') start"
 status=0
 "$BIN_DIR/$APP" backup --dest "\$DEST" --keep-days "\$KEEP_DAYS" \$SERVICES || status=\$?
+"$BIN_DIR/$APP" verify --latest --notify "\$DEST" || status=1
+if [ "\$(date +%u)" = 7 ]; then
+    "$BIN_DIR/$APP" test-restore --latest "\$DEST" || status=1
+fi
 echo "=== \$(date '+%F %T') done, exit \$status"
 exit \$status
 EOF
@@ -298,6 +311,10 @@ WantedBy=timers.target
 EOF
         systemctl --user daemon-reload
         systemctl --user enable --now "$APP-nightly.timer" >/dev/null
+        if command -v crontab >/dev/null 2>&1 && crontab -l 2>/dev/null | grep -q -- "$APP-nightly"; then
+            crontab -l 2>/dev/null | grep -v -- "$APP-nightly" | crontab -
+            say "removed the old cron line, the systemd timer replaces it"
+        fi
         say "systemd timer enabled: systemctl --user list-timers $APP-nightly.timer"
         if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || echo no)" != yes ]; then
             warn "to run while you are logged out: sudo loginctl enable-linger $(id -un)"
@@ -312,12 +329,45 @@ EOF
     say "nightly backup of: $SERVICES -> $DEST (keep $KEEP_DAYS days), log: $STATE_DIR/nightly.log"
 }
 
+link_old_name() {
+    user_old="$HOME/.local/bin/$OLD_APP"
+    if [ "$SYSTEM" -eq 1 ] && [ -e "$user_old" ] && [ ! -L "$user_old" ]; then
+        ln -sf "$BIN_DIR/$APP" "$user_old"
+        say "$user_old now points to $BIN_DIR/$APP"
+    fi
+    old="$BIN_DIR/$OLD_APP"
+    if [ -e "$old" ] && [ ! -L "$old" ]; then
+        if [ "$SYSTEM" -eq 1 ]; then
+            sudo ln -sf "$APP" "$old"
+        else
+            ln -sf "$APP" "$old"
+        fi
+        say "$OLD_APP was renamed to $APP; $old now points to it, so old scripts keep working"
+    fi
+}
+
+remove_old_schedule() {
+    unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    if [ -f "$unit_dir/$OLD_APP-nightly.timer" ]; then
+        systemctl --user disable --now "$OLD_APP-nightly.timer" >/dev/null 2>&1 || true
+        rm -f "$unit_dir/$OLD_APP-nightly.timer" "$unit_dir/$OLD_APP-nightly.service"
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+        say "replaced the old $OLD_APP-nightly timer"
+    fi
+    if command -v crontab >/dev/null 2>&1 && crontab -l 2>/dev/null | grep -q -- "$OLD_APP-nightly"; then
+        crontab -l 2>/dev/null | grep -v -- "$OLD_APP-nightly" | crontab -
+        say "removed the old $OLD_APP-nightly cron line"
+    fi
+    rm -f "$HOME/.local/bin/$OLD_APP-nightly"
+}
+
 PATH_HINT=""
 check_docker
 if [ "$FROM_SOURCE" -eq 1 ] || ! download_release; then
     build_from_source
 fi
 say "installed $BIN_DIR/$APP"
+link_old_name
 remember_command
 
 if [ -n "$SCHEDULE" ]; then

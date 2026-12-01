@@ -13,6 +13,25 @@ fn stamp_of(dir_name: &str, folder: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(stamp, STAMP_FORMAT).ok()
 }
 
+pub(crate) fn old_dirs(
+    listing: &str,
+    folder: &str,
+    keep_days: u32,
+    now: NaiveDateTime,
+    keep: &[String],
+) -> Vec<String> {
+    let cutoff = now - Duration::days(i64::from(keep_days));
+    let mut old: Vec<String> = listing
+        .lines()
+        .map(|l| l.trim().trim_end_matches('/'))
+        .filter(|name| !keep.iter().any(|k| k == name))
+        .filter(|name| stamp_of(name, folder).is_some_and(|stamp| stamp < cutoff))
+        .map(String::from)
+        .collect();
+    old.sort();
+    old
+}
+
 pub(crate) fn prune(
     dest: &Path,
     folder: &str,
@@ -60,6 +79,16 @@ mod tests {
 
     fn at(s: &str) -> NaiveDateTime {
         NaiveDateTime::parse_from_str(s, STAMP_FORMAT).unwrap()
+    }
+
+    #[test]
+    fn old_remote_dirs() {
+        let listing = "shop_backup_2026-11-01_030000/\nshop_backup_2026-11-28_030000/\nshop_db_backup_2026-11-01_030000/\nshop_backup_2026-11-29_030000/\n";
+        let keep = vec!["shop_backup_2026-11-29_030000".to_string()];
+        assert_eq!(
+            old_dirs(listing, "shop", 7, at("2026-11-29_030000"), &keep),
+            vec!["shop_backup_2026-11-01_030000".to_string()]
+        );
     }
 
     #[test]

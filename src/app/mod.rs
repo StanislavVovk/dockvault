@@ -1,3 +1,13 @@
+mod history;
+mod keys;
+mod review;
+mod run_state;
+
+pub(crate) use history::HistoryState;
+pub(crate) use keys::run;
+pub(crate) use review::ReviewState;
+pub(crate) use run_state::{JobStatus, JobView, RunState};
+
 use crate::backup::preflight::{JobPreview, Preflight, Refreshed};
 use crate::backup::{self, CancelSender, Event, Failure, Job, Outcome};
 use crate::docker::{ContainerInfo, DataKind, DockerStatus, ServiceKey};
@@ -5,7 +15,7 @@ use crate::ui;
 use bollard::Docker;
 use ratatui::crossterm::event::{self, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::error::TryRecvError;
@@ -24,6 +34,7 @@ pub(crate) enum Screen {
     Review,
     Progress,
     Summary,
+    History,
 }
 
 impl Screen {
@@ -34,271 +45,8 @@ impl Screen {
             Screen::Review => 3,
             Screen::Progress => 4,
             Screen::Summary => 5,
+            Screen::History => 0,
         }
-    }
-}
-
-pub(crate) struct ReviewState {
-    pub(crate) dest: PathBuf,
-    keys: HashSet<ServiceKey>,
-    pending: Vec<Job>,
-    pub(crate) preflight: Option<Preflight>,
-    pub(crate) cursor: usize,
-    rx: Option<oneshot::Receiver<Refreshed>>,
-}
-
-impl ReviewState {
-    pub(crate) fn rows(&self) -> Vec<(&Job, Option<&JobPreview>)> {
-        match &self.preflight {
-            Some(p) => p.items.iter().map(|i| (&i.job, Some(&i.preview))).collect(),
-            None => self.pending.iter().map(|job| (job, None)).collect(),
-        }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.preflight
-            .as_ref()
-            .map_or(self.pending.len(), |p| p.items.len())
-    }
-
-    fn jobs(&self) -> Vec<Job> {
-        self.rows()
-            .into_iter()
-            .map(|(job, _)| job.clone())
-            .collect()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum JobStatus {
-    Waiting,
-    Running {
-        started: Instant,
-        dir: PathBuf,
-        file: Option<String>,
-        bytes: u64,
-    },
-    Done {
-        dir: PathBuf,
-        took: Duration,
-        outcome: Outcome,
-    },
-    Failed {
-        dir: Option<PathBuf>,
-        took: Option<Duration>,
-        error: String,
-    },
-    Cancelled {
-        dir: Option<PathBuf>,
-    },
-}
-
-impl JobStatus {
-    fn dir(&self) -> Option<&Path> {
-        match self {
-            JobStatus::Waiting => None,
-            JobStatus::Running { dir, .. } | JobStatus::Done { dir, .. } => Some(dir),
-            JobStatus::Failed { dir, .. } | JobStatus::Cancelled { dir } => dir.as_deref(),
-        }
-    }
-
-    fn started(&self) -> Option<Instant> {
-        match self {
-            JobStatus::Running { started, .. } => Some(*started),
-            _ => None,
-        }
-    }
-
-    fn finished(self, result: Result<Outcome, Failure>) -> JobStatus {
-        let took = self.started().map(|s| s.elapsed());
-        let dir = self.dir().map(Path::to_path_buf);
-        match result {
-            Ok(outcome) => JobStatus::Done {
-                dir: dir.unwrap_or_default(),
-                took: took.unwrap_or_default(),
-                outcome,
-            },
-            Err(Failure::Cancelled) => JobStatus::Cancelled { dir },
-            Err(Failure::Error(error)) => JobStatus::Failed { dir, took, error },
-        }
-    }
-}
-
-pub(crate) struct JobView {
-    pub(crate) job: Job,
-    pub(crate) est_bytes: Option<u64>,
-    pub(crate) status: JobStatus,
-}
-
-impl JobView {
-    pub(crate) fn bytes(&self) -> u64 {
-        match &self.status {
-            JobStatus::Running { bytes, .. } => *bytes,
-            JobStatus::Done { outcome, .. } => outcome.bytes,
-            _ => 0,
-        }
-    }
-
-    pub(crate) fn file(&self) -> Option<&str> {
-        match &self.status {
-            JobStatus::Running { file, .. } => file.as_deref(),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn dir(&self) -> Option<&Path> {
-        self.status.dir()
-    }
-
-    pub(crate) fn took(&self) -> Option<Duration> {
-        match &self.status {
-            JobStatus::Done { took, .. } => Some(*took),
-            JobStatus::Failed { took, .. } => *took,
-            _ => None,
-        }
-    }
-
-    pub(crate) fn is_active(&self) -> bool {
-        matches!(self.status, JobStatus::Waiting | JobStatus::Running { .. })
-    }
-
-    pub(crate) fn needs_attention(&self) -> bool {
-        match &self.status {
-            JobStatus::Failed { .. } | JobStatus::Cancelled { .. } => true,
-            JobStatus::Done { outcome, .. } => !outcome.warnings.is_empty(),
-            _ => false,
-        }
-    }
-}
-
-pub(crate) struct LogLine {
-    pub(crate) time: String,
-    pub(crate) service: String,
-    pub(crate) message: String,
-}
-
-pub(crate) struct RunState {
-    pub(crate) dest: PathBuf,
-    pub(crate) jobs: Vec<JobView>,
-    pub(crate) log: Vec<LogLine>,
-    pub(crate) finished: bool,
-    pub(crate) cancelling: bool,
-    started: Instant,
-    elapsed_before: Duration,
-    pub(crate) elapsed: Duration,
-    pub(crate) cursor: usize,
-    index_map: Vec<usize>,
-    rx: UnboundedReceiver<Event>,
-    cancel: CancelSender,
-}
-
-impl RunState {
-    pub(crate) fn ok_count(&self) -> usize {
-        self.jobs
-            .iter()
-            .filter(|j| matches!(j.status, JobStatus::Done { .. }))
-            .count()
-    }
-
-    pub(crate) fn partial_count(&self) -> usize {
-        self.jobs
-            .iter()
-            .filter(|j| matches!(&j.status, JobStatus::Done { outcome, .. } if !outcome.warnings.is_empty()))
-            .count()
-    }
-
-    pub(crate) fn failed_count(&self) -> usize {
-        self.jobs
-            .iter()
-            .filter(|j| matches!(j.status, JobStatus::Failed { .. }))
-            .count()
-    }
-
-    pub(crate) fn cancelled_count(&self) -> usize {
-        self.jobs
-            .iter()
-            .filter(|j| matches!(j.status, JobStatus::Cancelled { .. }))
-            .count()
-    }
-
-    pub(crate) fn written_bytes(&self) -> u64 {
-        self.jobs
-            .iter()
-            .filter(|j| matches!(j.status, JobStatus::Done { .. }))
-            .map(JobView::bytes)
-            .sum()
-    }
-
-    fn view(&mut self, job: usize) -> Option<&mut JobView> {
-        let i = *self.index_map.get(job)?;
-        self.jobs.get_mut(i)
-    }
-
-    fn apply(&mut self, event: Event) {
-        match event {
-            Event::Started { job, dir } => {
-                if let Some(view) = self.view(job) {
-                    view.status = JobStatus::Running {
-                        started: Instant::now(),
-                        dir,
-                        file: None,
-                        bytes: 0,
-                    };
-                }
-            }
-            Event::Log { job, message } => {
-                let service = self
-                    .view(job)
-                    .map(|v| v.job.folder.clone())
-                    .unwrap_or_default();
-                self.log.push(LogLine {
-                    time: chrono::Local::now().format("%H:%M:%S").to_string(),
-                    service,
-                    message,
-                });
-                if self.log.len() > LOG_LIMIT {
-                    self.log.remove(0);
-                }
-            }
-            Event::Progress { job, bytes: now } => {
-                if let Some(JobStatus::Running { bytes, .. }) =
-                    self.view(job).map(|v| &mut v.status)
-                {
-                    *bytes = now;
-                }
-            }
-            Event::File { job, name } => {
-                if let Some(JobStatus::Running { file, .. }) = self.view(job).map(|v| &mut v.status)
-                {
-                    *file = Some(name);
-                }
-            }
-            Event::Done { job, result } => {
-                if let Some(view) = self.view(job) {
-                    let status = std::mem::replace(&mut view.status, JobStatus::Waiting);
-                    view.status = status.finished(result);
-                }
-            }
-            Event::Finished => self.finish(),
-        }
-    }
-
-    fn finish(&mut self) {
-        for &i in &self.index_map {
-            if let Some(view) = self.jobs.get_mut(i)
-                && view.is_active()
-            {
-                let status = std::mem::replace(&mut view.status, JobStatus::Waiting);
-                view.status = status.finished(Err(Failure::Error(TASK_DIED.to_string())));
-            }
-        }
-        self.finished = true;
-        self.cancelling = false;
-        self.cursor = self
-            .jobs
-            .iter()
-            .position(JobView::needs_attention)
-            .unwrap_or(0);
     }
 }
 
@@ -356,6 +104,9 @@ pub(crate) struct App {
     message: Option<String>,
     review: Option<ReviewState>,
     run: Option<RunState>,
+    parallel: usize,
+    profile_input: Option<String>,
+    history: Option<HistoryState>,
 }
 
 impl App {
@@ -373,6 +124,9 @@ impl App {
             message: None,
             review: None,
             run: None,
+            parallel: 1,
+            profile_input: None,
+            history: None,
         };
         app.table_state
             .select((!app.visible().is_empty()).then_some(0));
@@ -505,154 +259,15 @@ impl App {
         self.screen = Screen::Destination;
     }
 
-    fn open_review(&mut self) {
-        if self.dest_input.trim().is_empty() {
-            self.message = Some("enter a destination folder".to_string());
-            return;
-        }
-        let jobs = self.plan();
-        if jobs.is_empty() {
-            self.message = Some("nothing selected".to_string());
-            return;
-        }
-        self.review = Some(ReviewState {
-            dest: self.dest_path(),
-            keys: self.selected.clone(),
-            pending: jobs,
-            preflight: None,
-            cursor: 0,
-            rx: None,
-        });
-        self.rerun_preflight();
-        self.screen = Screen::Review;
-    }
-
-    fn rerun_preflight(&mut self) {
-        let Some(review) = self.review.as_mut() else {
-            return;
-        };
-        review.pending = review.jobs();
-        let (tx, rx) = oneshot::channel();
-        let task = backup::preflight::refresh(
-            self.client.clone(),
-            review.keys.clone(),
-            review.pending.clone(),
-            review.dest.clone(),
-        );
-        tokio::spawn(async move {
-            let _ = tx.send(task.await);
-        });
-        review.preflight = None;
-        review.rx = Some(rx);
-    }
-
-    fn review_move(&mut self, down: bool) {
-        let Some(review) = self.review.as_mut() else {
-            return;
-        };
-        review.cursor = step_cursor(review.cursor, review.len(), down);
-    }
-
-    fn skip_job(&mut self) {
-        let Some(review) = self.review.as_mut() else {
-            return;
-        };
-        if review.len() <= 1 {
-            self.message = Some("cannot skip the last service, press esc to go back".to_string());
-            return;
-        }
-        let mut jobs = review.jobs();
-        let job = jobs.remove(review.cursor);
-        review.keys.remove(&job.key);
-        review.preflight = None;
-        review.pending = jobs;
-        review.cursor = review.cursor.min(review.pending.len() - 1);
-        self.rerun_preflight();
-    }
-
-    fn start_from_review(&mut self) {
-        let Some(review) = self.review.as_ref() else {
-            return;
-        };
-        let Some(preflight) = review.preflight.as_ref() else {
-            self.message = Some("preflight is still running".to_string());
-            return;
-        };
-        if preflight.items.is_empty() {
-            self.message = Some("nothing to back up, press esc to go back".to_string());
-            return;
-        }
-        if preflight.has_failures() {
-            self.message =
-                Some("fix the failed checks, skip the service with x, or press p".to_string());
-            return;
-        }
-        let items = preflight
-            .items
-            .iter()
-            .map(|i| (i.job.clone(), i.preview.est_bytes))
-            .collect();
-        let dest = review.dest.clone();
-        self.start_run(items, dest);
-    }
-
-    fn spawn_backup(
-        &self,
-        jobs: Vec<Job>,
-        dest: PathBuf,
-    ) -> (UnboundedReceiver<Event>, CancelSender) {
-        let (tx, rx) = unbounded_channel();
-        let (cancel_tx, cancel_rx) = backup::cancel_channel();
-        tokio::spawn(backup::run(self.client.clone(), jobs, dest, tx, cancel_rx));
-        (rx, cancel_tx)
-    }
-
-    fn start_run(&mut self, items: Vec<(Job, Option<u64>)>, dest: PathBuf) {
-        if let Err(e) = std::fs::create_dir_all(&dest) {
-            self.message = Some(format!("cannot create {}: {e}", dest.display()));
-            return;
-        }
-        let jobs: Vec<Job> = items.iter().map(|(job, _)| job.clone()).collect();
-        let (rx, cancel) = self.spawn_backup(jobs, dest.clone());
-        let count = items.len();
-        self.run = Some(RunState {
-            dest,
-            jobs: items
-                .into_iter()
-                .map(|(job, est_bytes)| JobView {
-                    job,
-                    est_bytes,
-                    status: JobStatus::Waiting,
-                })
-                .collect(),
-            log: Vec::new(),
-            finished: false,
-            cancelling: false,
-            started: Instant::now(),
-            elapsed_before: Duration::ZERO,
-            elapsed: Duration::ZERO,
-            cursor: 0,
-            index_map: (0..count).collect(),
-            rx,
-            cancel,
-        });
-        self.screen = Screen::Progress;
-    }
-
-    fn cancel_run(&mut self) -> bool {
-        let Some(run) = self.run.as_mut() else {
-            return false;
-        };
-        if run.finished || run.cancelling {
-            return false;
-        }
-        run.cancelling = true;
-        let _ = run.cancel.send(true);
-        self.message = Some("cancelling, cleaning up… press ctrl+c again to quit now".to_string());
-        true
-    }
-
     fn drain_events(&mut self) {
+        if let Some(h) = self.history.as_mut()
+            && let Some(rx) = h.rx.as_ref()
+            && let Ok((dir, result)) = rx.try_recv()
+        {
+            h.checks.insert(dir, result);
+            h.checking = None;
+            h.rx = None;
+        }
         let mut fresh_containers = None;
         if let Some(review) = self.review.as_mut()
             && let Some(rx) = review.rx.as_mut()
@@ -704,57 +319,6 @@ impl App {
             self.message = None;
         }
     }
-
-    fn summary_move(&mut self, down: bool) {
-        let Some(run) = self.run.as_mut() else {
-            return;
-        };
-        run.cursor = step_cursor(run.cursor, run.jobs.len(), down);
-    }
-
-    fn retry_failed(&mut self) {
-        let Some(run) = self.run.as_ref() else {
-            return;
-        };
-        let failed: Vec<usize> = run
-            .jobs
-            .iter()
-            .enumerate()
-            .filter(|(_, j)| {
-                matches!(
-                    j.status,
-                    JobStatus::Failed { .. } | JobStatus::Cancelled { .. }
-                )
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if failed.is_empty() {
-            self.message = Some("nothing failed".to_string());
-            return;
-        }
-        let jobs = failed.iter().map(|&i| run.jobs[i].job.clone()).collect();
-        let (rx, cancel) = self.spawn_backup(jobs, run.dest.clone());
-
-        let Some(run) = self.run.as_mut() else {
-            return;
-        };
-        for &i in &failed {
-            run.jobs[i].status = JobStatus::Waiting;
-        }
-        run.index_map = failed;
-        run.rx = rx;
-        run.cancel = cancel;
-        run.finished = false;
-        run.elapsed_before = run.elapsed;
-        run.started = Instant::now();
-        self.screen = Screen::Progress;
-    }
-
-    fn back_to_select(&mut self) {
-        self.run = None;
-        self.review = None;
-        self.screen = Screen::Select;
-    }
 }
 
 fn step_cursor(cursor: usize, len: usize, down: bool) -> usize {
@@ -781,82 +345,6 @@ fn expand_home(path: &str) -> PathBuf {
         return PathBuf::from(home);
     }
     PathBuf::from(path)
-}
-
-pub(crate) fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
-    loop {
-        app.drain_events();
-        terminal.draw(|frame| ui::render(frame, app))?;
-
-        if !event::poll(TICK)? {
-            continue;
-        }
-        let TermEvent::Key(key) = event::read()? else {
-            continue;
-        };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('c') {
-            if app.screen == Screen::Progress && app.cancel_run() {
-                continue;
-            }
-            break;
-        }
-        app.message = None;
-
-        match app.screen {
-            Screen::Select => match key.code {
-                KeyCode::Char('q') => break,
-                KeyCode::Char('d') => app.toggle_details(),
-                KeyCode::Char('a') => app.toggle_all(),
-                KeyCode::Char(' ') => app.toggle_selected(),
-                KeyCode::Enter => app.open_destination(),
-                KeyCode::Down => app.next(),
-                KeyCode::Up => app.prev(),
-                _ => {}
-            },
-            Screen::Destination => match key.code {
-                KeyCode::Esc => app.screen = Screen::Select,
-                KeyCode::Enter => app.open_review(),
-                KeyCode::Backspace => {
-                    app.dest_input.pop();
-                }
-                KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                    app.dest_input.push(c)
-                }
-                _ => {}
-            },
-            Screen::Review => match key.code {
-                KeyCode::Char('q') => break,
-                KeyCode::Esc => {
-                    app.review = None;
-                    app.screen = Screen::Destination;
-                }
-                KeyCode::Enter => app.start_from_review(),
-                KeyCode::Char('p') => app.rerun_preflight(),
-                KeyCode::Char('x') => app.skip_job(),
-                KeyCode::Down => app.review_move(true),
-                KeyCode::Up => app.review_move(false),
-                _ => {}
-            },
-            Screen::Progress => {
-                if matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q')) {
-                    app.cancel_run();
-                }
-            }
-            Screen::Summary => match key.code {
-                KeyCode::Char('q') => break,
-                KeyCode::Char('r') => app.retry_failed(),
-                KeyCode::Enter | KeyCode::Esc => app.back_to_select(),
-                KeyCode::Down => app.summary_move(true),
-                KeyCode::Up => app.summary_move(false),
-                _ => {}
-            },
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1301,5 +789,53 @@ mod screen_preview {
         let mut terminal = Terminal::new(TestBackend::new(140, 16)).unwrap();
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
         println!("{}", terminal.backend());
+    }
+
+    #[tokio::test]
+    async fn history_screen_lists_and_verifies_backups() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let dest = std::env::temp_dir().join(format!("ic-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        for (name, status) in [
+            ("shop_db_backup_2026-11-29_030000", "ok"),
+            ("shop_db_backup_2026-11-30_030000", "failed"),
+        ] {
+            let dir = dest.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("manifest.json"),
+                format!(r#"{{"service":"shop_db","strategy":"pg_dump all databases + globals","status":"{status}","files":[]}}"#),
+            )
+            .unwrap();
+        }
+        let client = Docker::connect_with_local_defaults().unwrap();
+        let status = DockerStatus {
+            version: "29.1.3".into(),
+            api: "1.52".into(),
+        };
+        let mut app = App::new(client, Vec::new(), status);
+        app.dest_input = dest.display().to_string();
+        app.open_history();
+        assert_eq!(app.screen, Screen::History);
+        let h = app.history_state().unwrap();
+        assert_eq!(h.entries.len(), 2);
+        assert_eq!(h.entries[0].status, "failed");
+        app.history_move(true);
+        app.verify_selected();
+        for _ in 0..50 {
+            app.drain_events();
+            if app.history_state().unwrap().checking.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut terminal = Terminal::new(TestBackend::new(130, 12)).unwrap();
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let screen = format!("{}", terminal.backend());
+        println!("{screen}");
+        assert!(screen.contains("2026-11-29 03:00"));
+        assert!(screen.contains("✓ verified"));
+        assert!(screen.contains("✗ failed"));
+        std::fs::remove_dir_all(&dest).unwrap();
     }
 }

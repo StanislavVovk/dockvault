@@ -1,7 +1,8 @@
-use super::{Job, Strategy, postgres};
+use super::{Job, Strategy, mysql, postgres};
 use crate::docker::{ContainerInfo, ServiceKey, get_containers};
 use bollard::Docker;
-use std::collections::HashSet;
+use bollard::query_parameters::DataUsageOptionsBuilder;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -161,9 +162,18 @@ pub(crate) async fn run(client: Docker, jobs: Vec<Job>, dest: PathBuf) -> Prefli
     }
     let free_bytes = free_space(&dest);
 
+    let sizes = if jobs
+        .iter()
+        .any(|j| matches!(j.strategy, Strategy::Volumes(_)))
+    {
+        volume_sizes(&client).await
+    } else {
+        HashMap::new()
+    };
+
     let mut items = Vec::new();
     for job in jobs {
-        let preview = check_job(&client, &job).await;
+        let preview = check_job(&client, &job, &sizes).await;
         items.push(PlannedJob { job, preview });
     }
 
@@ -194,24 +204,71 @@ pub(crate) async fn run(client: Docker, jobs: Vec<Job>, dest: PathBuf) -> Prefli
     }
 }
 
-async fn check_job(client: &Docker, job: &Job) -> JobPreview {
+async fn volume_sizes(client: &Docker) -> HashMap<String, u64> {
+    let options = DataUsageOptionsBuilder::new().verbose(true).build();
+    let Ok(usage) = client.df(Some(options)).await else {
+        return HashMap::new();
+    };
+    usage
+        .volume_usage
+        .and_then(|v| v.items)
+        .map(|items| sizes_from_items(&items))
+        .unwrap_or_default()
+}
+
+fn sizes_from_items(items: &[serde_json::Value]) -> HashMap<String, u64> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("Name")?.as_str()?;
+            let size = item.get("UsageData")?.get("Size")?.as_i64()?;
+            u64::try_from(size)
+                .ok()
+                .map(|size| (name.to_string(), size))
+        })
+        .collect()
+}
+
+async fn check_job(client: &Docker, job: &Job, sizes: &HashMap<String, u64>) -> JobPreview {
     let name = &job.folder;
     let mut checks = Vec::new();
     let mut files = Vec::new();
     let mut est_bytes = None;
 
     match &job.strategy {
-        Strategy::Postgres if !job.running => checks.push(Check::new(
+        strategy if strategy.needs_running() && !job.running => checks.push(Check::new(
             Level::Fail,
             format!("{name}: container {} is not running", job.container_name),
         )),
+        Strategy::Mongo | Strategy::Redis | Strategy::MinIo(_) => {
+            let preview = match job.strategy {
+                Strategy::Mongo => super::mongo::preflight(client, &job.container_id, name).await,
+                Strategy::Redis => super::redis::preflight(client, &job.container_id, name).await,
+                _ => {
+                    let mut p = super::minio::preflight(client, &job.container_id, name).await;
+                    if let Strategy::MinIo(volumes) = &job.strategy {
+                        p.est_bytes = volumes.iter().map(|v| sizes.get(v).copied()).sum();
+                    }
+                    p
+                }
+            };
+            checks.extend(preview.checks);
+            files = preview.files;
+            est_bytes = preview.est_bytes;
+        }
+        Strategy::MySql => {
+            let my = mysql::preflight(client, &job.container_id, name).await;
+            checks.extend(my.checks);
+            files = my.files;
+            est_bytes = my.est_bytes;
+        }
         Strategy::Postgres => {
             let pg = postgres::preflight(client, &job.container_id, name).await;
             checks.extend(pg.checks);
             est_bytes = pg.est_bytes;
             if !pg.databases.is_empty() {
-                let mut used = HashSet::from(["globals.sql".to_string()]);
-                files.push("globals.sql".to_string());
+                let mut used = HashSet::from(["globals.sql.gz".to_string()]);
+                files.push("globals.sql.gz".to_string());
                 files.extend(
                     pg.databases
                         .iter()
@@ -222,10 +279,17 @@ async fn check_job(client: &Docker, job: &Job) -> JobPreview {
         Strategy::Volumes(volumes) => {
             let mut used = HashSet::new();
             for volume in volumes {
+                if volume.starts_with('/') {
+                    files.push(format!(
+                        "volumes/{}",
+                        super::unique_name(&super::sanitize(volume), ".tar.gz", &mut used)
+                    ));
+                    continue;
+                }
                 match client.inspect_volume(volume).await {
                     Ok(_) => files.push(format!(
                         "volumes/{}",
-                        super::unique_name(&super::sanitize(volume), ".tar", &mut used)
+                        super::unique_name(&super::sanitize(volume), ".tar.gz", &mut used)
                     )),
                     Err(e) => checks.push(Check::new(
                         Level::Fail,
@@ -239,6 +303,10 @@ async fn check_job(client: &Docker, job: &Job) -> JobPreview {
                     format!("{name}: {} volume(s) found", volumes.len()),
                 ));
             }
+            est_bytes = volumes
+                .iter()
+                .map(|v| sizes.get(v).copied())
+                .sum::<Option<u64>>();
         }
         Strategy::Nothing => checks.push(Check::new(
             Level::Warn,
@@ -270,6 +338,21 @@ mod tests {
             Some(PathBuf::from("."))
         );
         assert!(is_writable(Path::new("no-such-dir-xyz")));
+    }
+
+    #[test]
+    fn volume_sizes_from_docker_df() {
+        let items: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[
+                {"Name": "minio_data", "UsageData": {"RefCount": 1, "Size": 48379230}},
+                {"Name": "not_computed", "UsageData": {"RefCount": 0, "Size": -1}},
+                {"Name": "no_usage"}
+            ]"#,
+        )
+        .unwrap();
+        let sizes = sizes_from_items(&items);
+        assert_eq!(sizes.get("minio_data"), Some(&48379230));
+        assert_eq!(sizes.len(), 1);
     }
 
     #[test]

@@ -11,7 +11,7 @@ fn log_dir() -> Option<PathBuf> {
         .or_else(|| {
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
         })?;
-    Some(state.join("infra-checker"))
+    Some(state.join("dockvault"))
 }
 
 fn open_log() -> Option<File> {
@@ -25,17 +25,44 @@ fn open_log() -> Option<File> {
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(dir.join("infra-checker.log"))
+        .open(dir.join("dockvault.log"))
         .ok()
+}
+
+const DEFAULT_FILTER: &str = "dockvault=debug,bollard=warn";
+
+fn json_wanted(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.eq_ignore_ascii_case("json"))
 }
 
 pub fn init_logging() {
     let Some(file) = open_log() else {
         return;
     };
-    tracing_subscriber::fmt()
+    let filter = std::env::var("DOCKVAULT_LOG")
+        .ok()
+        .and_then(|f| EnvFilter::try_new(f).ok())
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT_FILTER));
+    let builder = tracing_subscriber::fmt()
         .with_writer(Mutex::new(file))
         .with_ansi(false)
-        .with_env_filter(EnvFilter::new("infra_checker=debug,bollard=warn"))
-        .init();
+        .with_env_filter(filter);
+    if json_wanted(std::env::var("DOCKVAULT_LOG_FORMAT").ok().as_deref()) {
+        builder.json().flatten_event(true).init();
+    } else {
+        builder.init();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_format_is_opt_in() {
+        assert!(json_wanted(Some("json")));
+        assert!(json_wanted(Some("JSON")));
+        assert!(!json_wanted(Some("text")));
+        assert!(!json_wanted(None));
+    }
 }

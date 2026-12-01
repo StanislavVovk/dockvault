@@ -2,9 +2,10 @@ use crate::docker::classify::to_container_info;
 use anyhow::Context;
 use bollard::Docker;
 use bollard::query_parameters::ListContainersOptionsBuilder;
-pub use model::{ContainerInfo, DataKind, DockerStatus, Engine, Origin, ServiceKey};
 #[cfg(test)]
-pub use model::{MountInfo, MountKind};
+pub use model::MountInfo;
+pub use model::MountKind;
+pub use model::{ContainerInfo, DataKind, DockerStatus, Engine, Origin, ServiceKey};
 use tracing::{debug, info};
 
 mod classify;

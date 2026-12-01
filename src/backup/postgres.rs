@@ -2,7 +2,7 @@ use super::preflight::{Check, Level};
 use super::{Output, Reporter, exec};
 use anyhow::{Context, bail};
 use bollard::Docker;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 struct Creds {
@@ -12,46 +12,30 @@ struct Creds {
     has_password: bool,
 }
 
-async fn credentials(client: &Docker, container: &str) -> anyhow::Result<Creds> {
-    let inspect = client
-        .inspect_container(container, None)
-        .await
-        .context("cannot inspect container")?;
-    let env: HashMap<String, String> = inspect
-        .config
-        .and_then(|c| c.env)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|kv| {
-            kv.split_once('=')
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-        })
-        .collect();
+pub(super) async fn login(
+    client: &Docker,
+    container: &str,
+) -> anyhow::Result<(String, Vec<String>)> {
+    let creds = credentials(client, container).await?;
+    Ok((creds.user, creds.env))
+}
 
+async fn credentials(client: &Docker, container: &str) -> anyhow::Result<Creds> {
+    let env = super::container_env(client, container).await?;
     let user = env
         .get("POSTGRES_USER")
         .cloned()
         .unwrap_or_else(|| "postgres".to_string());
-
-    let (password, source) = if let Some(pw) = env.get("POSTGRES_PASSWORD") {
-        (Some(pw.clone()), "POSTGRES_PASSWORD".to_string())
-    } else if let Some(file) = env.get("POSTGRES_PASSWORD_FILE") {
-        let pw = exec::capture(client, container, &["cat", file], &[])
-            .await
-            .with_context(|| format!("cannot read password file {file}"))?;
-        (
-            Some(pw.trim_end_matches(['\n', '\r']).to_string()),
-            file.clone(),
-        )
-    } else {
-        (None, "no password set, using local socket".to_string())
-    };
-
+    let secret = super::read_secret(client, container, &env, "POSTGRES_PASSWORD").await?;
+    let source = secret.as_ref().map_or_else(
+        || "no password set, using local socket".to_string(),
+        |(_, source)| source.clone(),
+    );
     Ok(Creds {
         user,
-        has_password: password.is_some(),
-        env: password
-            .map(|pw| vec![format!("PGPASSWORD={pw}")])
+        has_password: secret.is_some(),
+        env: secret
+            .map(|(pw, _)| vec![format!("PGPASSWORD={pw}")])
             .unwrap_or_default(),
         source,
     })
@@ -169,29 +153,30 @@ pub(super) async fn backup(
     report.log(format!("databases: {}", databases.join(", ")));
 
     let mut output = Output::default();
-    let mut used = HashSet::from(["globals.sql".to_string()]);
+    let mut used = HashSet::from(["globals.sql.gz".to_string()]);
 
-    report.set_file("globals.sql");
+    report.set_file("globals.sql.gz");
     match exec::to_file(
         client,
         container,
         &["pg_dumpall", "-U", &creds.user, "--globals-only"],
         &creds.env,
-        &dir.join("globals.sql"),
+        &dir.join("globals.sql.gz"),
         report.cancel(),
         |b| report.progress(b),
     )
     .await
     {
-        Ok(bytes) => {
-            report.log(format!("globals.sql ✓ {}", super::human_bytes(bytes)));
+        Ok(written) => {
+            let bytes = written.bytes;
+            report.log(format!("globals.sql.gz ✓ {}", super::human_bytes(bytes)));
             output
                 .files
-                .push(super::FileEntry::new("globals.sql", bytes));
+                .push(super::FileEntry::new("globals.sql.gz", &written));
         }
         Err(e) if e.is::<super::Cancelled>() => return Err(e),
         Err(e) => output.warnings.push(format!(
-            "roles and tablespaces not saved (globals.sql): {e:#}"
+            "roles and tablespaces not saved (globals.sql.gz): {e:#}"
         )),
     }
 
@@ -202,7 +187,7 @@ pub(super) async fn backup(
         report.log(format!("pg_dump -Fc {db} → {file_name}"));
         let mut env = creds.env.clone();
         env.push(format!("PGDATABASE={db}"));
-        let bytes = exec::to_file(
+        let written = exec::to_file(
             client,
             container,
             &["pg_dump", "-U", &creds.user, "-Fc"],
@@ -213,9 +198,12 @@ pub(super) async fn backup(
         )
         .await
         .with_context(|| format!("pg_dump of {db} failed"))?;
+        let bytes = written.bytes;
         report.log(format!("{file_name} ✓ {}", super::human_bytes(bytes)));
         done_before += bytes;
-        output.files.push(super::FileEntry::new(&file_name, bytes));
+        output
+            .files
+            .push(super::FileEntry::new(&file_name, &written).from(db));
     }
     Ok(output)
 }

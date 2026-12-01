@@ -1,17 +1,26 @@
 mod exec;
+pub(crate) mod helper;
+pub(crate) mod minio;
+mod mongo;
+mod mysql;
+pub(crate) mod offsite;
 mod postgres;
 pub(crate) mod preflight;
+pub(crate) mod redis;
+pub(crate) mod restore;
 pub(crate) mod retention;
+mod service_config;
+pub(crate) mod verify;
 mod volumes;
 
-pub(crate) use volumes::remove_leftover_helpers;
+pub(crate) use helper::remove_leftover_helpers;
 
-use crate::docker::{ContainerInfo, DataKind, Engine, Origin, ServiceKey};
+use crate::docker::{ContainerInfo, DataKind, Engine, MountKind, Origin, ServiceKey};
 pub(crate) use crate::names::{sanitize, unique_name};
 use anyhow::Context;
 use bollard::Docker;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
@@ -19,14 +28,45 @@ use tokio::sync::watch;
 #[derive(Debug, Clone)]
 pub(crate) enum Strategy {
     Postgres,
+    MySql,
+    Mongo,
+    Redis,
+    MinIo(Vec<String>),
     Volumes(Vec<String>),
     Nothing,
 }
 
 impl Strategy {
+    pub(crate) fn needs_running(&self) -> bool {
+        matches!(
+            self,
+            Strategy::Postgres
+                | Strategy::MySql
+                | Strategy::Mongo
+                | Strategy::Redis
+                | Strategy::MinIo(_)
+        )
+    }
+
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Strategy::Postgres => "postgres",
+            Strategy::MySql => "mysql",
+            Strategy::Mongo => "mongo",
+            Strategy::Redis => "redis",
+            Strategy::MinIo(_) => "minio",
+            Strategy::Volumes(_) => "volumes",
+            Strategy::Nothing => "nothing",
+        }
+    }
+
     pub(crate) fn describe(&self) -> String {
         match self {
             Strategy::Postgres => "pg_dump all databases + globals".to_string(),
+            Strategy::MySql => "mysqldump all databases".to_string(),
+            Strategy::Mongo => "mongodump all databases".to_string(),
+            Strategy::Redis => "redis BGSAVE snapshot".to_string(),
+            Strategy::MinIo(_) => "minio object mirror".to_string(),
             Strategy::Volumes(v) => format!("tar {} volume(s)", v.len()),
             Strategy::Nothing => "nothing to back up".to_string(),
         }
@@ -68,6 +108,47 @@ pub(crate) fn plan(containers: &[ContainerInfo], selected: &HashSet<ServiceKey>)
     jobs
 }
 
+const SYSTEM_PATHS: [&str; 10] = [
+    "/", "/etc", "/proc", "/sys", "/dev", "/run", "/var/run", "/boot", "/root", "/home",
+];
+
+pub(crate) fn data_bind(source: &str) -> bool {
+    let path = Path::new(source);
+    let trimmed = source.trim_end_matches('/');
+    let trimmed = if trimmed.is_empty() { "/" } else { trimmed };
+    path.is_absolute()
+        && !SYSTEM_PATHS.contains(&trimmed)
+        && !["/proc/", "/sys/", "/dev/", "/run/", "/var/run/", "/etc/"]
+            .iter()
+            .any(|p| source.starts_with(p))
+        && (crate::target::is_remote() || path.is_dir())
+}
+
+pub(crate) fn add_binds(jobs: &mut [Job], containers: &[ContainerInfo]) {
+    for job in jobs.iter_mut() {
+        let Some(c) = containers.iter().find(|c| c.id() == job.container_id) else {
+            continue;
+        };
+        let binds: Vec<String> = c
+            .mounts()
+            .iter()
+            .filter(|m| m.rw)
+            .filter_map(|m| match &m.kind {
+                MountKind::Bind { source } if data_bind(source) => Some(source.clone()),
+                _ => None,
+            })
+            .collect();
+        if binds.is_empty() {
+            continue;
+        }
+        match &mut job.strategy {
+            Strategy::Volumes(sources) => sources.extend(binds),
+            Strategy::Nothing => job.strategy = Strategy::Volumes(binds),
+            _ => {}
+        }
+    }
+}
+
 fn job_for(key: &ServiceKey, c: &ContainerInfo) -> Job {
     let volumes: Vec<String> = c
         .mounts()
@@ -78,17 +159,24 @@ fn job_for(key: &ServiceKey, c: &ContainerInfo) -> Job {
 
     let (strategy, mut warning) = match c.kind() {
         DataKind::Engine(Engine::Postgres) => (Strategy::Postgres, None),
-        _ if volumes.is_empty() => (Strategy::Nothing, None),
-        DataKind::Engine(engine) => (
+        DataKind::Engine(Engine::MySql) => (Strategy::MySql, None),
+        DataKind::Engine(Engine::MongoDb) => (Strategy::Mongo, None),
+        DataKind::Engine(Engine::Redis) => (Strategy::Redis, None),
+        DataKind::Engine(Engine::MinIo) if !crate::target::is_remote() => {
+            (Strategy::MinIo(volumes.clone()), None)
+        }
+        DataKind::Engine(Engine::MinIo) if !volumes.is_empty() => (
             Strategy::Volumes(volumes),
-            Some(format!(
-                "hot copy of a running {} volume may be inconsistent",
-                engine.label()
-            )),
+            Some(
+                "remote host: the MinIO volume is copied while it runs; \
+                 run dockvault on that host for the object mirror"
+                    .to_string(),
+            ),
         ),
+        _ if volumes.is_empty() => (Strategy::Nothing, None),
         _ => (Strategy::Volumes(volumes), None),
     };
-    if matches!(strategy, Strategy::Postgres) && !c.is_running() {
+    if strategy.needs_running() && !c.is_running() {
         warning = Some("container is not running: start it first".to_string());
     }
 
@@ -155,6 +243,16 @@ pub(crate) async fn cancelled(rx: &mut CancelReceiver) {
     }
 }
 
+pub(crate) async fn with_cancel<T>(
+    mut cancel: CancelReceiver,
+    work: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::select! {
+        result = work => result,
+        _ = cancelled(&mut cancel) => Err(Cancelled.into()),
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum Event {
     Started {
@@ -188,6 +286,7 @@ pub(crate) struct Reporter {
 
 impl Reporter {
     fn log(&self, message: String) {
+        tracing::debug!(event = "step", job = self.job, message = %strip_control(&message));
         let _ = self.tx.send(Event::Log {
             job: self.job,
             message: strip_control(&message),
@@ -215,16 +314,26 @@ impl Reporter {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct FileEntry {
-    name: String,
-    bytes: u64,
+    pub(crate) name: String,
+    pub(crate) bytes: u64,
+    pub(crate) sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source: Option<String>,
 }
 
 impl FileEntry {
-    fn new(name: &str, bytes: u64) -> FileEntry {
+    fn new(name: &str, written: &exec::Written) -> FileEntry {
         FileEntry {
             name: name.to_string(),
-            bytes,
+            bytes: written.bytes,
+            sha256: written.sha256.clone(),
+            source: None,
         }
+    }
+
+    fn from(mut self, source: &str) -> FileEntry {
+        self.source = Some(source.to_string());
+        self
     }
 }
 
@@ -240,6 +349,7 @@ struct Manifest<'a> {
     service: &'a str,
     container: &'a str,
     image: &'a str,
+    kind: &'static str,
     strategy: String,
     started_at: String,
     finished_at: String,
@@ -255,15 +365,40 @@ pub(crate) async fn run(
     dest: PathBuf,
     tx: UnboundedSender<Event>,
     cancel: CancelReceiver,
+    parallel: usize,
 ) {
+    use futures_util::StreamExt;
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H%M%S").to_string();
-    for (i, job) in jobs.iter().enumerate() {
+    let work = jobs.iter().enumerate().map(|(i, job)| {
+        let client = &client;
+        let tx = &tx;
+        let cancel = &cancel;
+        let dest = &dest;
+        let stamp = &stamp;
+        async move { run_one(client, i, job, dest, stamp, tx, cancel).await }
+    });
+    futures_util::stream::iter(work)
+        .for_each_concurrent(parallel.max(1), |f| f)
+        .await;
+    let _ = tx.send(Event::Finished);
+}
+
+async fn run_one(
+    client: &Docker,
+    i: usize,
+    job: &Job,
+    dest: &Path,
+    stamp: &str,
+    tx: &UnboundedSender<Event>,
+    cancel: &CancelReceiver,
+) {
+    {
         if *cancel.borrow() {
             let _ = tx.send(Event::Done {
                 job: i,
                 result: Err(Failure::Cancelled),
             });
-            continue;
+            return;
         }
         let report = Reporter {
             tx: tx.clone(),
@@ -276,7 +411,32 @@ pub(crate) async fn run(
             dir: dir.clone(),
         });
 
-        let result = run_with_manifest(&client, job, &dir, &report).await;
+        let started = std::time::Instant::now();
+        let result = run_with_manifest(client, job, &dir, &report).await;
+        let seconds = started.elapsed().as_secs_f64();
+        match &result {
+            Ok(outcome) => tracing::info!(
+                event = "backup_done",
+                host = crate::target::label(),
+                service = %job.folder,
+                strategy = %job.strategy.describe(),
+                dir = %dir.display(),
+                status = if outcome.warnings.is_empty() { "ok" } else { "partial" },
+                bytes = outcome.bytes,
+                seconds,
+                warnings = outcome.warnings.len(),
+            ),
+            Err(e) => tracing::warn!(
+                event = "backup_done",
+                host = crate::target::label(),
+                service = %job.folder,
+                strategy = %job.strategy.describe(),
+                dir = %dir.display(),
+                status = if e.is::<Cancelled>() { "cancelled" } else { "failed" },
+                seconds,
+                error = %strip_control(&format!("{e:#}")),
+            ),
+        }
         let _ = tx.send(Event::Done {
             job: i,
             result: result.map_err(|e| {
@@ -288,7 +448,6 @@ pub(crate) async fn run(
             }),
         });
     }
-    let _ = tx.send(Event::Finished);
 }
 
 async fn run_with_manifest(
@@ -301,8 +460,32 @@ async fn run_with_manifest(
 
     let started_at = chrono::Local::now().to_rfc3339();
     let outcome = run_job(client, job, dir, report).await;
+    if let Err(e) = service_config::write(client, &job.container_id, dir).await {
+        report.log(format!("! service.json not written: {e:#}"));
+    }
     let finished_at = chrono::Local::now().to_rfc3339();
 
+    let outcome = outcome.and_then(|output| {
+        let files: Vec<verify::ManifestFile> = output
+            .files
+            .iter()
+            .map(|f| verify::ManifestFile {
+                name: f.name.clone(),
+                bytes: f.bytes,
+                sha256: None,
+                source: None,
+            })
+            .collect();
+        let problems = verify::check_files(dir, job.strategy.kind(), &files);
+        if problems.is_empty() {
+            if !files.is_empty() {
+                report.log(format!("verified {} file(s) ✓", files.len()));
+            }
+            Ok(output)
+        } else {
+            anyhow::bail!("verification failed: {}", problems.join("; "))
+        }
+    });
     let was_cancelled = outcome.as_ref().is_err_and(|e| e.is::<Cancelled>());
     let (output, error) = match outcome {
         Ok(output) => (output, None),
@@ -318,10 +501,11 @@ async fn run_with_manifest(
         (None, false) => "partial",
     };
     let manifest = Manifest {
-        tool: concat!("infra-checker ", env!("CARGO_PKG_VERSION")),
+        tool: concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION")),
         service: &job.folder,
         container: &job.container_name,
         image: &job.image,
+        kind: job.strategy.kind(),
         strategy: job.strategy.describe(),
         started_at,
         finished_at,
@@ -351,11 +535,15 @@ async fn run_job(
     report: &Reporter,
 ) -> anyhow::Result<Output> {
     match &job.strategy {
-        Strategy::Postgres => {
-            if !job.running {
-                anyhow::bail!("container {} is not running", job.container_name);
-            }
-            postgres::backup(client, &job.container_id, dir, report).await
+        _ if job.strategy.needs_running() && !job.running => {
+            anyhow::bail!("container {} is not running", job.container_name)
+        }
+        Strategy::Postgres => postgres::backup(client, &job.container_id, dir, report).await,
+        Strategy::MySql => mysql::backup(client, &job.container_id, dir, report).await,
+        Strategy::Mongo => mongo::backup(client, &job.container_id, dir, report).await,
+        Strategy::Redis => redis::backup(client, &job.container_id, dir, report).await,
+        Strategy::MinIo(_) => {
+            minio::backup(client, &job.container_id, &job.folder, dir, report).await
         }
         Strategy::Volumes(names) => volumes::backup(client, names, dir, report).await,
         Strategy::Nothing => {
@@ -372,6 +560,47 @@ async fn write_manifest(dir: &Path, manifest: &Manifest<'_>) -> anyhow::Result<(
     file.write_all(&json).await?;
     file.sync_all().await?;
     Ok(())
+}
+
+pub(crate) async fn container_env(
+    client: &Docker,
+    container: &str,
+) -> anyhow::Result<HashMap<String, String>> {
+    let inspect = client
+        .inspect_container(container, None)
+        .await
+        .context("cannot inspect container")?;
+    Ok(inspect
+        .config
+        .and_then(|c| c.env)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|kv| {
+            kv.split_once('=')
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+        })
+        .collect())
+}
+
+pub(crate) async fn read_secret(
+    client: &Docker,
+    container: &str,
+    env: &HashMap<String, String>,
+    key: &str,
+) -> anyhow::Result<Option<(String, String)>> {
+    if let Some(value) = env.get(key) {
+        return Ok(Some((value.clone(), key.to_string())));
+    }
+    let Some(file) = env.get(&format!("{key}_FILE")) else {
+        return Ok(None);
+    };
+    let value = exec::capture(client, container, &["cat", file], &[])
+        .await
+        .with_context(|| format!("cannot read secret file {file}"))?;
+    Ok(Some((
+        value.trim_end_matches(['\n', '\r']).to_string(),
+        file.clone(),
+    )))
 }
 
 pub(crate) async fn create_private_dir(path: &Path) -> anyhow::Result<()> {
@@ -484,16 +713,23 @@ mod tests {
     fn db_volume_copy_warns_and_stateless_has_nothing() {
         let cs = vec![
             standalone(
+                "elastic",
+                DataKind::Engine(Engine::MongoDb),
+                vec![mount(vol("m"), true)],
+                true,
+            ),
+            standalone("web", DataKind::Stateless, Vec::new(), true),
+            standalone(
                 "redis",
                 DataKind::Engine(Engine::Redis),
                 vec![mount(vol("r"), true)],
                 true,
             ),
-            standalone("web", DataKind::Stateless, Vec::new(), true),
         ];
         let jobs = plan(&cs, &select(&cs));
-        assert!(jobs[0].warning.as_deref().unwrap().contains("hot copy"));
+        assert!(matches!(jobs[0].strategy, Strategy::Mongo));
         assert!(matches!(jobs[1].strategy, Strategy::Nothing));
+        assert!(matches!(jobs[2].strategy, Strategy::Redis));
     }
 
     #[test]

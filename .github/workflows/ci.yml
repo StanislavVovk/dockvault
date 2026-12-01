@@ -1,0 +1,37 @@
+name: ci
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  e2e:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: cargo build --locked
+      - name: pull images
+        run: |
+          pids=""
+          for image in postgres:16 mariadb:11 mongo:7 redis:7 alpine:3 rclone/rclone:1 \
+            "cgr.dev/chainguard/minio@sha256:fdbc0d5b977a24ad86a8525f49c6bec64fe869742f92b9009957e67f80729ae4"; do
+            docker pull -q "$image" &
+            pids="$pids $!"
+          done
+          for pid in $pids; do wait "$pid"; done
+      - run: ./tests/e2e.sh
