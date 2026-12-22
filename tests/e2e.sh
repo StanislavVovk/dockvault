@@ -178,6 +178,73 @@ rclone_m 'rclone purge m:uploads'
 check "minio restore" "$BIN" restore --yes "$DEST"/"$P"-minio_backup_*
 check "minio objects are back" test "$(rclone_m 'rclone lsf m:uploads' | wc -l)" -eq 2
 
+step "off-site copy and download"
+rclone_m 'rclone mkdir m:offsite'
+minio_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$P-minio")
+printf 'ci-secret-1\n' >"$WORK/s3.secret"
+printf 'crypt-secret-1\n' >"$WORK/crypt.pass"
+cat >"$WORK/offsite.toml" <<EOF
+[[offsite]]
+name = "s3"
+type = "s3"
+provider = "Minio"
+endpoint = "http://$minio_ip:9000"
+access_key_id = "ciadmin"
+secret_access_key_file = "$WORK/s3.secret"
+encrypt_password_file = "$WORK/crypt.pass"
+bucket = "offsite"
+path = "ci"
+EOF
+chmod 600 "$WORK"/offsite.toml "$WORK"/s3.secret "$WORK"/crypt.pass
+check "backup is copied off-site" env DOCKVAULT_CONFIG="$WORK/offsite.toml" "$BIN" backup --dest "$WORK/offsite" "$P-pg"
+name=$(basename "$WORK/offsite/$P"-pg_backup_*)
+check "download --list shows it" sh -c "DOCKVAULT_CONFIG='$WORK/offsite.toml' '$BIN' download --list | grep -qx '$name'"
+check "download decrypts and verifies" env DOCKVAULT_CONFIG="$WORK/offsite.toml" "$BIN" download --dest "$WORK/back" "$name"
+check "downloaded files are identical" diff -r "$WORK/offsite/$name" "$WORK/back/$name"
+check "downloaded backup restores" "$BIN" test-restore "$WORK/back"
+check "download is private" test -z "$(find "$WORK/back" -perm /077)"
+check_fails "download does not overwrite" env DOCKVAULT_CONFIG="$WORK/offsite.toml" "$BIN" download --dest "$WORK/back" "$name"
+cp "$WORK/last.log" "$WORK/overwrite.log"
+check "overwrite is refused for the right reason" grep -q "already exists" "$WORK/overwrite.log"
+remote_files=$(rclone_m 'rclone lsf -R --files-only m:offsite/ci')
+check "remote copy exists" test -n "$remote_files"
+check "remote names are encrypted" test -z "$(printf '%s' "$remote_files" | grep -E '_backup_|manifest' || true)"
+
+step "off-site retention, damage and interruption"
+plain="$WORK/plain.toml"
+grep -v encrypt_password_file "$WORK/offsite.toml" | sed 's/path = "ci"/path = "plain"/' >"$plain"
+echo 'keep_days = 1' >>"$plain"
+chmod 600 "$plain"
+old="$P-pg_backup_2000-01-01_000000"
+other="$P-other_backup_2000-01-01_000000"
+rclone_m "echo x | rclone rcat m:offsite/plain/$old/x.dump; echo x | rclone rcat m:offsite/plain/$other/x.dump"
+check "backup to a target with keep_days" env DOCKVAULT_CONFIG="$plain" "$BIN" backup --dest "$WORK/plain" "$P-pg"
+name=$(basename "$WORK/plain/$P"-pg_backup_*)
+folders=$(rclone_m 'rclone lsf --dirs-only m:offsite/plain' | sort | tr -d '\n')
+check "only the old backup of this service is removed" test "$folders" = "$(printf '%s/\n%s/\n' "$other" "$name" | sort | tr -d '\n')"
+DOCKVAULT_CONFIG="$plain" "$BIN" download --list >"$WORK/list.log" 2>/dev/null || true
+check "unfinished uploads are not listed" test "$(cat "$WORK/list.log")" = "$name"
+rclone_m "rclone copyto m:offsite/plain/$name/shop.dump m:offsite/good.dump && echo broken | rclone rcat m:offsite/plain/$name/shop.dump"
+check_fails "damaged download fails" env DOCKVAULT_CONFIG="$plain" "$BIN" download --dest "$WORK/back2" "$name"
+check "damaged download does not look like a backup" test ! -e "$WORK/back2/$name"
+rclone_m "rclone copyto m:offsite/good.dump m:offsite/plain/$name/shop.dump"
+check "download can be repeated after the repair" env DOCKVAULT_CONFIG="$plain" "$BIN" download --dest "$WORK/back2" "$name"
+check "repaired download is identical" diff -r "$WORK/plain/$name" "$WORK/back2/$name"
+
+sed 's#^endpoint = .*#endpoint = "http://10.255.255.1:9000"#' "$plain" >"$WORK/dead.toml"
+chmod 600 "$WORK/dead.toml"
+DOCKVAULT_CONFIG="$WORK/dead.toml" "$BIN" backup --dest "$WORK/dead" "$P-pg" >"$WORK/dead.log" 2>&1 &
+pid=$!
+for _ in $(seq 300); do grep -q 's3: copying' "$WORK/dead.log" && break; sleep 0.1; done
+sleep 1
+kill -INT "$pid"
+code=0
+wait "$pid" || code=$?
+check "ctrl+c during the upload ends with an error" test "$code" -ne 0
+check "ctrl+c during the upload is reported" grep -q 'interrupted, the copy there is incomplete' "$WORK/dead.log"
+check "local backup survives an interrupted upload" "$BIN" verify "$WORK/dead"
+check "interrupted upload leaves no helper" test -z "$(docker ps -aq --filter "label=dockvault.pid=$pid")"
+
 step "cancel"
 docker volume create "$P-big-data" >/dev/null
 docker run --rm -v "$P-big-data:/d" alpine:3 sh -c 'head -c 400000000 /dev/urandom > /d/big.bin'

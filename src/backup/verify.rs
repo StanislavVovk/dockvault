@@ -330,6 +330,7 @@ pub(crate) fn backup_dirs(path: &Path, latest: bool) -> anyhow::Result<Vec<std::
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| p.join("manifest.json").is_file())
+        .filter(|p| p.extension().is_none_or(|e| e != "partial"))
         .collect();
     dirs.sort();
     if latest {
@@ -491,5 +492,20 @@ mod tests {
         let report = verify_dir(&dir);
         assert!(report.problems.iter().any(|p| p.contains("sha256")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unfinished_downloads_are_not_backups() {
+        let root = std::env::temp_dir().join(format!("ic-partial-{}", std::process::id()));
+        for name in [
+            "a_backup_2026-12-01_030000",
+            "a_backup_2026-12-02_030000.partial",
+        ] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("manifest.json"), "{}").unwrap();
+        }
+        let dirs = backup_dirs(&root, true).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(dirs, [root.join("a_backup_2026-12-01_030000")]);
     }
 }

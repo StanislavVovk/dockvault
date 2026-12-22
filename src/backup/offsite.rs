@@ -1,7 +1,9 @@
-use super::{exec, helper, retention};
+use super::{exec, helper, retention, strip_control, verify};
 use crate::config::{OffsiteKind, OffsiteTarget};
+use crate::progress::{CopyStats, rclone_line};
 use anyhow::Context;
 use bollard::Docker;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub(super) const RCLONE_IMAGE: &str = super::helper::RCLONE_IMAGE;
@@ -162,107 +164,318 @@ pub(crate) struct Upload {
     pub(crate) folder: String,
 }
 
+pub(crate) enum Report {
+    Line(String),
+    Uploaded(String),
+    Progress(String),
+}
+
+struct Remote<'a> {
+    client: &'a Docker,
+    helper: String,
+    env: Vec<String>,
+    base: String,
+}
+
+impl<'a> Remote<'a> {
+    async fn open(
+        client: &'a Docker,
+        target: &OffsiteTarget,
+        local: Option<String>,
+        user: Option<String>,
+        report: &impl Fn(Report),
+    ) -> anyhow::Result<Self> {
+        let log = |m: String| report(Report::Line(m));
+        let mut plan = plan(target)?;
+        for warning in &plan.warnings {
+            log(format!("! {}: {warning}", target.name));
+        }
+        helper::ensure_image(client, RCLONE_IMAGE, log).await?;
+        plan.binds.extend(local);
+        let spec = helper::Spec {
+            image: RCLONE_IMAGE,
+            binds: plan.binds,
+            network: None,
+            user,
+        };
+        let mut remote = Remote {
+            client,
+            helper: helper::start(client, spec).await?,
+            env: Vec::new(),
+            base: plan.base,
+        };
+        for (key, secret) in plan.obscure {
+            match obscure(client, &remote.helper, &secret).await {
+                Ok(value) => plan.env.push((key, value)),
+                Err(e) => {
+                    remote.close().await;
+                    return Err(e);
+                }
+            }
+        }
+        remote.env = env_list(&plan.env);
+        Ok(remote)
+    }
+
+    async fn rclone(&self, args: &[&str]) -> anyhow::Result<String> {
+        let cmd = [&["rclone"], args].concat();
+        exec::capture(self.client, &self.helper, &cmd, &self.env).await
+    }
+
+    async fn copy(
+        &self,
+        src: &str,
+        dst: &str,
+        filter: &[&str],
+        on_stats: impl Fn(CopyStats),
+    ) -> anyhow::Result<()> {
+        let mut cmd = vec![
+            "rclone",
+            "copy",
+            src,
+            dst,
+            "--use-json-log",
+            "--stats=1s",
+            "--stats-log-level=NOTICE",
+        ];
+        cmd.extend(filter);
+        exec::capture_with(self.client, &self.helper, &cmd, &self.env, |line| {
+            rclone_line(line).map(&on_stats).err()
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn folders(&self) -> anyhow::Result<String> {
+        self.rclone(&["lsf", &self.base, "--dirs-only"])
+            .await
+            .context("cannot list remote backups")
+    }
+
+    /// Backups whose upload finished: `manifest.json` is always uploaded last.
+    async fn finished(&self) -> anyhow::Result<Vec<String>> {
+        let listing = self
+            .rclone(&[
+                "lsf",
+                &self.base,
+                "--recursive",
+                "--max-depth=2",
+                "--files-only",
+                "--include=/*/manifest.json",
+            ])
+            .await
+            .context("cannot list remote backups")?;
+        Ok(backup_names(&listing))
+    }
+
+    /// Must run before every return: a value cannot clean up a container when it is dropped.
+    async fn close(self) {
+        helper::remove(self.client, &self.helper).await;
+    }
+}
+
 pub(crate) async fn upload(
     client: &Docker,
     target: &OffsiteTarget,
     dest: &Path,
     uploads: &[Upload],
-    log: impl Fn(String),
+    report: impl Fn(Report),
 ) -> anyhow::Result<()> {
-    let mut plan = plan(target)?;
-    for warning in &plan.warnings {
-        log(format!("! {}: {warning}", target.name));
-    }
-    helper::ensure_image(client, RCLONE_IMAGE, &log).await?;
-    let mut binds = plan.binds.clone();
-    binds.push(format!("{}:/backups:ro", dest.display()));
-    let spec = helper::Spec {
-        image: RCLONE_IMAGE,
-        binds,
-        network: None,
-        user: None,
-    };
-    let id = helper::start(client, spec).await?;
+    let local = format!("{}:/backups:ro", dest.display());
+    let remote = Remote::open(client, target, Some(local), None, &report).await?;
+    let result = copy_and_prune(&remote, target, uploads, &report).await;
+    remote.close().await;
+    result
+}
 
-    let result = async {
-        for (key, secret) in std::mem::take(&mut plan.obscure) {
-            let value = obscure(client, &id, &secret).await?;
-            plan.env.push((key, value));
-        }
-        let env = env_list(&plan.env);
-        let run = |args: Vec<String>| {
-            let env = env.clone();
-            let client = client.clone();
-            let id = id.clone();
-            async move {
-                let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                exec::capture(&client, &id, &args, &env).await
-            }
-        };
-
-        for upload in uploads {
-            let name = upload
-                .dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .context("bad backup folder name")?;
-            let src = format!("/backups/{name}");
-            let dst = join(&plan.base, name);
-            log(format!("{}: copying {name}", target.name));
-            run(vec![
-                "rclone".into(),
-                "copy".into(),
-                src.clone(),
-                dst.clone(),
-            ])
+async fn copy_and_prune(
+    remote: &Remote<'_>,
+    target: &OffsiteTarget,
+    uploads: &[Upload],
+    report: &impl Fn(Report),
+) -> anyhow::Result<()> {
+    let log = |m: String| report(Report::Line(m));
+    for (i, upload) in uploads.iter().enumerate() {
+        let name = upload
+            .dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("bad backup folder name")?;
+        let src = format!("/backups/{name}");
+        let dst = join(&remote.base, name);
+        log(format!("{}: copying {name}", target.name));
+        remote
+            .copy(&src, &dst, &["--exclude=/manifest.json"], |stats| {
+                report(Report::Progress(format!(
+                    "{}: {} of {} · {} · {}",
+                    target.name,
+                    i + 1,
+                    uploads.len(),
+                    upload.folder,
+                    stats.text()
+                )))
+            })
             .await
             .with_context(|| format!("copy of {name} to {} failed", target.name))?;
-            let check = vec![
-                "rclone".into(),
-                "check".into(),
-                src,
-                dst,
-                "--one-way".into(),
-            ];
-            run(check).await.with_context(|| {
-                format!("{name} on {} does not match the local copy", target.name)
-            })?;
-            log(format!("{}: {name} ✓ uploaded and checked", target.name));
-        }
-
-        if let Some(days) = target.keep_days.filter(|d| *d > 0) {
-            let listing = run(vec![
-                "rclone".into(),
-                "lsf".into(),
-                plan.base.clone(),
-                "--dirs-only".into(),
-            ])
+        remote
+            .copy(&src, &dst, &[], |_| {})
             .await
-            .context("cannot list remote backups")?;
-            let now = chrono::Local::now().naive_local();
-            let fresh: Vec<String> = uploads
-                .iter()
-                .filter_map(|u| u.dir.file_name()?.to_str().map(String::from))
-                .collect();
-            for upload in uploads {
-                for old in retention::old_dirs(&listing, &upload.folder, days, now, &fresh) {
-                    run(vec![
-                        "rclone".into(),
-                        "purge".into(),
-                        join(&plan.base, &old),
-                    ])
+            .with_context(|| format!("copy of {name} to {} failed", target.name))?;
+        remote
+            .rclone(&["check", &src, &dst, "--one-way"])
+            .await
+            .with_context(|| format!("{name} on {} does not match the local copy", target.name))?;
+        report(Report::Uploaded(format!(
+            "{}: {name} ✓ uploaded and checked",
+            target.name
+        )));
+    }
+
+    if let Some(days) = target.keep_days.filter(|d| *d > 0) {
+        let listing = remote.folders().await?;
+        let now = chrono::Local::now().naive_local();
+        let fresh: Vec<String> = uploads
+            .iter()
+            .filter_map(|u| u.dir.file_name()?.to_str().map(String::from))
+            .collect();
+        for upload in uploads {
+            for old in retention::old_dirs(&listing, &upload.folder, days, now, &fresh) {
+                remote
+                    .rclone(&["purge", &join(&remote.base, &old)])
                     .await
                     .with_context(|| format!("cannot remove {old} on {}", target.name))?;
-                    log(format!("{}: removed old backup {old}", target.name));
-                }
+                log(format!("{}: removed old backup {old}", target.name));
             }
         }
-        anyhow::Ok(())
     }
-    .await;
+    Ok(())
+}
 
-    helper::remove(client, &id).await;
+fn backup_names(listing: &str) -> Vec<String> {
+    let mut names: Vec<String> = listing
+        .lines()
+        .filter_map(|l| l.trim().strip_suffix("/manifest.json"))
+        .filter(|n| n.contains("_backup_"))
+        .map(String::from)
+        .collect();
+    names.sort();
+    names
+}
+
+pub(crate) async fn list(
+    client: &Docker,
+    target: &OffsiteTarget,
+    report: impl Fn(Report),
+) -> anyhow::Result<Vec<String>> {
+    let remote = Remote::open(client, target, None, None, &report).await?;
+    let names = remote.finished().await;
+    remote.close().await;
+    names
+}
+
+fn private_dir(path: &Path) -> anyhow::Result<()> {
+    let created = std::fs::DirBuilder::new().mode(0o700).create(path);
+    if let Err(e) = created
+        && !(e.kind() == std::io::ErrorKind::AlreadyExists && path.symlink_metadata()?.is_dir())
+    {
+        return Err(e).with_context(|| format!("cannot create {}", path.display()));
+    }
+    make_private(path)
+}
+
+/// rclone creates files readable by everyone; local backups are 0700/0600.
+fn make_private(dir: &Path) -> anyhow::Result<()> {
+    let set = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("cannot make {} private", path.display()))
+    };
+    set(dir, 0o700)?;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            make_private(&entry.path())?;
+        } else if kind.is_file() {
+            set(&entry.path(), 0o600)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies one backup folder from the target into `dest`, verifies it and returns its path.
+/// Until it is verified it stays in `<name>.partial`, so a rerun can continue it.
+pub(crate) async fn download(
+    client: &Docker,
+    target: &OffsiteTarget,
+    name: &str,
+    dest: &Path,
+    report: impl Fn(Report),
+) -> anyhow::Result<PathBuf> {
+    // as the current user, or the files would belong to root
+    let me = std::fs::metadata("/proc/self").context("cannot read the current user")?;
+    let user = format!("{}:{}", me.uid(), me.gid());
+    let local = format!("{}:/download", dest.display());
+    let remote = Remote::open(client, target, Some(local), Some(user), &report).await?;
+    let result = fetch(&remote, target, name, dest, &report).await;
+    remote.close().await;
     result
+}
+
+async fn fetch(
+    remote: &Remote<'_>,
+    target: &OffsiteTarget,
+    name: &str,
+    dest: &Path,
+    report: &impl Fn(Report),
+) -> anyhow::Result<PathBuf> {
+    if !remote.finished().await?.iter().any(|n| n == name) {
+        anyhow::bail!(
+            "`{name}` is not on {} or its upload never finished; see `dockvault download --list` \
+             (an empty list can also mean a wrong encryption password)",
+            target.name
+        );
+    }
+    let dir = dest.join(name);
+    if dir.exists() {
+        anyhow::bail!("{} already exists, nothing was downloaded", dir.display());
+    }
+    let partial = dest.join(format!("{name}.partial"));
+    private_dir(&partial)?;
+    report(Report::Line(format!("{}: downloading {name}", target.name)));
+    let src = join(&remote.base, name);
+    remote
+        .copy(&src, &format!("/download/{name}.partial"), &[], |stats| {
+            report(Report::Progress(format!(
+                "{}: {}",
+                target.name,
+                stats.text()
+            )))
+        })
+        .await
+        .with_context(|| format!("download of {name} from {} failed", target.name))?;
+    make_private(&partial)?;
+
+    report(Report::Line(format!("{}: verifying {name}", target.name)));
+    let folder = partial.clone();
+    let checked = tokio::task::spawn_blocking(move || verify::verify_dir(&folder))
+        .await
+        .context("verification crashed")?;
+    if !checked.ok() {
+        anyhow::bail!(
+            "{name} failed verification: {}. It is kept in {}; run the command again to fetch \
+             changed files, or delete that folder to start from zero",
+            strip_control(&checked.problems.join("; ")),
+            partial.display()
+        );
+    }
+    if verify::read_manifest(&partial)?.status == "partial" {
+        report(Report::Line(format!(
+            "! {name} was made as a partial backup, some data was not saved"
+        )));
+    }
+    std::fs::rename(&partial, &dir)
+        .with_context(|| format!("cannot rename {}", partial.display()))?;
+    Ok(dir)
 }
 
 #[cfg(test)]
@@ -291,6 +504,29 @@ mod tests {
         assert_eq!(join("dst:bucket", "host1"), "dst:bucket/host1");
         assert_eq!(join("dst:bucket", ""), "dst:bucket");
         assert_eq!(join("remote:a/", "b"), "remote:a/b");
+    }
+
+    #[test]
+    fn listing_keeps_only_backups() {
+        let listing = "b_backup_2026-12-02_030000/manifest.json\nother/manifest.json\n\
+                       a_backup_2026-12-01_030000/manifest.json\nc_backup_2026-12-03_030000/\n";
+        assert_eq!(
+            backup_names(listing),
+            ["a_backup_2026-12-01_030000", "b_backup_2026-12-02_030000"]
+        );
+        assert!(backup_names("").is_empty());
+    }
+
+    #[test]
+    fn downloads_are_made_private() {
+        let root = std::env::temp_dir().join(format!("ic-private-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/a.dump"), "x").unwrap();
+        private_dir(&root).unwrap();
+        let mode = |p: &str| root.join(p).metadata().unwrap().permissions().mode() & 0o777;
+        let modes = [mode(""), mode("sub"), mode("sub/a.dump")];
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(modes, [0o700, 0o700, 0o600]);
     }
 
     #[test]

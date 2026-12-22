@@ -6,6 +6,7 @@ mod headless;
 mod logging;
 mod names;
 mod notify;
+mod progress;
 mod target;
 mod theme;
 mod ui;
@@ -27,6 +28,10 @@ async fn main() -> anyhow::Result<()> {
         return headless::print_version();
     }
 
+    if args.first().map(String::as_str) == Some("download") {
+        return headless::download(&args[1..]).await;
+    }
+
     let client = target::connect(host.as_deref()).await?;
 
     let status = check_health(&client).await?;
@@ -38,9 +43,10 @@ async fn main() -> anyhow::Result<()> {
         Some("restore") => return headless::restore(client, &args[1..]).await,
         Some("test-restore") => return headless::test_restore(client, &args[1..]).await,
         Some(other) => anyhow::bail!(
-            "unknown command `{other}`\n{}\n{}\n{}\n{}",
+            "unknown command `{other}`\n{}\n{}\n{}\n{}\n{}",
             headless::USAGE,
             headless::VERIFY_USAGE,
+            headless::DOWNLOAD_USAGE,
             headless::RESTORE_USAGE,
             headless::TEST_RESTORE_USAGE
         ),

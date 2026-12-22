@@ -93,18 +93,53 @@ pub(super) async fn capture(
     cmd: &[&str],
     env: &[String],
 ) -> anyhow::Result<String> {
+    capture_with(client, container, cmd, env, |line| Some(line.to_string())).await
+}
+
+/// Takes the finished lines out of `pending` and leaves the unfinished rest in it.
+fn drain_lines(pending: &mut Vec<u8>) -> Vec<Vec<u8>> {
+    let mut lines = Vec::new();
+    while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+        lines.push(pending.drain(..=end).collect());
+    }
+    lines
+}
+
+/// Like `capture`, but shows every stderr line to `on_stderr` as it arrives. What it returns is
+/// kept for the error message.
+pub(super) async fn capture_with(
+    client: &Docker,
+    container: &str,
+    cmd: &[&str],
+    env: &[String],
+    mut on_stderr: impl FnMut(&str) -> Option<String>,
+) -> anyhow::Result<String> {
     let (id, started) = start(client, container, cmd, env).await?;
     let StartExecResults::Attached { mut output, .. } = started else {
         bail!("exec started detached");
     };
     let mut stdout = Vec::new();
     let mut stderr = String::new();
+    let mut pending = Vec::new();
+    let mut take_line = |line: &[u8]| {
+        if let Some(text) = on_stderr(String::from_utf8_lossy(line).trim_end()) {
+            push_stderr(&mut stderr, format!("{text}\n").as_bytes());
+        }
+    };
     while let Some(chunk) = output.next().await {
         match chunk.with_context(|| format!("output of `{}` broke", cmd[0]))? {
             LogOutput::StdOut { message } => stdout.extend_from_slice(&message),
-            LogOutput::StdErr { message } => push_stderr(&mut stderr, &message),
+            LogOutput::StdErr { message } => {
+                pending.extend_from_slice(&message);
+                for line in drain_lines(&mut pending) {
+                    take_line(&line);
+                }
+            }
             _ => {}
         }
+    }
+    if !pending.is_empty() {
+        take_line(&pending);
     }
     check_exit(client, &id, cmd, &stderr).await?;
     Ok(String::from_utf8_lossy(&stdout).into_owned())
@@ -217,6 +252,8 @@ pub(super) async fn from_file(
 #[derive(Debug, Clone)]
 pub(super) struct Written {
     pub(super) bytes: u64,
+    /// Bytes before compression, the same unit `on_progress` reports.
+    pub(super) raw: u64,
     pub(super) sha256: String,
 }
 
@@ -291,6 +328,7 @@ pub(super) async fn to_file(
             .with_context(|| format!("cannot rename to {}", path.display()))?;
         Ok(Written {
             bytes: written,
+            raw,
             sha256: format!("{:x}", hasher.finalize()),
         })
     }
@@ -305,6 +343,18 @@ pub(super) async fn to_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_split_over_chunks_are_joined() {
+        let mut pending = b"one\ntw".to_vec();
+        assert_eq!(drain_lines(&mut pending), [b"one\n".to_vec()]);
+        pending.extend_from_slice(b"o\nthree\nrest");
+        assert_eq!(
+            drain_lines(&mut pending),
+            [b"two\n".to_vec(), b"three\n".to_vec()]
+        );
+        assert_eq!(pending, b"rest");
+    }
 
     #[test]
     fn stderr_keeps_the_tail() {

@@ -364,6 +364,7 @@ pub(super) async fn backup(
         .extend((snap.objects == 0).then(|| "MinIO has no objects".to_string()));
     let written = exec::Written {
         bytes: snap.list_bytes,
+        raw: snap.list_bytes,
         sha256: snap.list_sha256,
     };
     output.files.push(super::FileEntry::new(LIST, &written));
