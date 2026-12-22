@@ -8,7 +8,7 @@ can be test-restored and copied off-site. Docker Compose, Docker Swarm and plain
 supported.
 
 ```
- dockvault  v0.6.0 · host: local · Docker 29.1.3        1 selected · 19 of 55 services · databases & storage · step 1/5
+ dockvault  v0.7.0 · host: local · Docker 29.1.3        1 selected · 19 of 55 services · databases & storage · step 1/5
 ┌ Services ──────────────────────────────────────────────────────────┐┌ Details · mc_redmine/db ─────────────┐
 │      SERVICE                     KIND      ORIGIN    IMAGE         ││Container  mc_redmine-db-1 · c555fb… │
 │> [x] mc_redmine/db               postgres  compose   postgres:15   ││Kind       postgres                   │
