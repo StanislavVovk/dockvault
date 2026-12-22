@@ -1,6 +1,6 @@
 [package]
 name = "dockvault"
-version = "0.6.0"
+version = "0.7.0"
 description = "Back up Docker Compose, Swarm and standalone services from a TUI or cron"
 repository = "https://github.com/StanislavVovk/dockvault"
 license = "MIT"
