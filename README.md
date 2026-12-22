@@ -116,6 +116,8 @@ dockvault --host prod backup --profile nightly # Docker on another server over S
 dockvault verify [--latest] ~/backups          # check sizes, sha256 and file structure
 dockvault test-restore [--latest] ~/backups    # restore into a throwaway container and count tables
 dockvault restore [--into <container>] [--with-users] [--yes] <backup folder>
+dockvault download --list                      # backups on the off-site target
+dockvault download --dest ~/restored <backup>  # get one back, decrypted and verified
 ```
 
 - `<service>` is the backup folder name (`project_service` for Compose, the Swarm service name, or
@@ -125,7 +127,11 @@ dockvault restore [--into <container>] [--with-users] [--yes] <backup folder>
   password, unknown name) skips only that service.
 - `--keep-days N` removes old backups, see [Retention](#retention).
 - `SIGINT` and `SIGTERM` cancel cleanly: the running dump stops, unfinished files and helper
-  containers are removed, and the manifest is marked `cancelled`.
+  containers are removed, and the manifest is marked `cancelled`. During the off-site copy the
+  local backups are kept, the copy is reported as failed and the unfinished one is not listed by
+  `download --list`.
+- Progress (size, speed, time left for uploads) is one changing line in a terminal and one line per
+  minute in a log file.
 - `dockvault --version` prints the version.
 
 Exit code `0` means every service was backed up completely. Anything skipped, failed, partial or
@@ -237,14 +243,20 @@ remote side.
 Every target also takes `name`, `path`, `keep_days` and `encrypt_password_file`. With
 `encrypt_password_file`, the target is wrapped in rclone `crypt`: file contents **and names** are
 encrypted before they leave the server. Keep that password somewhere other than the server; without
-it the copies cannot be read. To get them back:
+it the copies cannot be read.
+
+To get a backup back, on this server or on a new one with the same config and secret files:
 
 ```bash
-rclone obscure "$(cat crypt.pass)"     # put the output into RCLONE_CONFIG_ENC_PASSWORD
-RCLONE_CONFIG_ENC_TYPE=crypt RCLONE_CONFIG_ENC_REMOTE=<target>:<path> \
-RCLONE_CONFIG_ENC_PASSWORD=<obscured> rclone copy enc: ./restored
-dockvault verify ./restored
+dockvault download --list                                        # what is on the target
+dockvault download --dest ~/restored mc_redmine_db_backup_2026-12-22_202801
+dockvault test-restore ~/restored
 ```
+
+`download` decrypts and verifies the backup and makes it readable only by you. It never overwrites an
+existing backup folder. Until it is verified the backup stays in `<name>.partial`; after an
+interruption run the same command again: finished files are kept, an unfinished file starts over. With several `[[offsite]]` targets add
+`--from <name>`. It always runs on this machine, `--host` has no effect.
 
 Secrets are read from files and passed to rclone only through its environment.
 
@@ -255,7 +267,9 @@ After every `backup` and `test-restore` run:
 - `ping_url` is always called: Uptime Kuma push URLs get `status=up|down&msg=<summary>`, other URLs
   (healthchecks.io) are pinged as is on success and with `/fail` on problems;
 - Telegram and the webhook are used when something was skipped, failed, partial or cancelled, or on
-  every run with `on_success = true`. Messages list the affected services and the reason.
+  every run with `on_success = true`. Messages list the affected services and the reason, the size
+  of every backup and what was copied off-site. Long errors are shortened, the full text is in the
+  log.
 
 Notifications are sent with `curl`, which reads URLs and tokens from stdin, so they do not appear
 in the process list.

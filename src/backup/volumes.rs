@@ -41,7 +41,7 @@ pub(super) async fn backup(
         .with_context(|| format!("backup of volume {volume} failed"))?;
         let bytes = written.bytes;
         report.log(format!("{shown} ✓ {}", super::human_bytes(bytes)));
-        done_before += bytes;
+        done_before += written.raw;
         output
             .files
             .push(super::FileEntry::new(&shown, &written).from(volume));

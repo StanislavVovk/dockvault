@@ -316,7 +316,7 @@ pub(super) async fn backup(
         .with_context(|| format!("dump of {db} failed"))?;
         let bytes = written.bytes;
         report.log(format!("{file_name} ✓ {}", super::human_bytes(bytes)));
-        done_before += bytes;
+        done_before += written.raw;
         output
             .files
             .push(super::FileEntry::new(&file_name, &written).from(db));

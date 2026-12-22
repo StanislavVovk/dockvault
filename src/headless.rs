@@ -2,10 +2,15 @@ use crate::backup::preflight::{self, Level};
 use crate::backup::{self, Event, Failure, Job, offsite, retention};
 use crate::docker::{ContainerInfo, ServiceKey, get_containers};
 use crate::notify::{self, Summary};
+use crate::progress::{Dump, Meter};
 use anyhow::{Context, bail};
 use bollard::Docker;
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tokio::signal::unix::SignalKind;
 
 pub(crate) const USAGE: &str = "usage: dockvault backup --dest <dir> [--keep-days N] [--jobs N] [--with-binds] [--skip-preflight] <service>...";
@@ -193,6 +198,7 @@ async fn run_backup(
         bail!("nothing to back up: {} service(s) skipped", summary.skipped);
     }
 
+    let started = Instant::now();
     let names: Vec<String> = jobs.iter().map(|j| j.folder.clone()).collect();
     let mut dirs: Vec<Option<PathBuf>> = vec![None; names.len()];
     let mut ok_jobs: Vec<usize> = Vec::new();
@@ -209,6 +215,7 @@ async fn run_backup(
         args.jobs,
     ));
 
+    let meter = Meter::new();
     let name = |job: usize| names.get(job).map_or("?", String::as_str);
     let mut done = 0;
     let mut failed = 0;
@@ -220,24 +227,37 @@ async fn run_backup(
         tokio::signal::unix::signal(SignalKind::interrupt()).context("cannot listen for SIGINT")?;
     let mut terminate = tokio::signal::unix::signal(SignalKind::terminate())
         .context("cannot listen for SIGTERM")?;
+    let mut running: Vec<Option<Dump>> = names.iter().map(|_| None).collect();
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         let event = tokio::select! {
             event = rx.recv() => event,
+            _ = tick.tick() => {
+                let lines: Vec<String> = running
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(job, dump)| Some(dump.as_ref()?.text(name(job))))
+                    .collect();
+                meter.update(&lines.join(" | "));
+                continue;
+            }
             _ = interrupt.recv() => {
                 if interrupt_seen {
+                    meter.clear();
                     stop_now(&docker).await;
                 }
                 interrupt_seen = true;
-                eprintln!("interrupted, cancelling and cleaning up… (press ctrl+c again to stop now)");
+                meter.err("interrupted, cancelling and cleaning up… (press ctrl+c again to stop now)");
                 let _ = cancel_tx.send(true);
                 continue;
             }
             _ = terminate.recv() => {
                 if interrupt_seen {
+                    meter.clear();
                     stop_now(&docker).await;
                 }
                 interrupt_seen = true;
-                eprintln!("terminated, cancelling and cleaning up…");
+                meter.err("terminated, cancelling and cleaning up…");
                 let _ = cancel_tx.send(true);
                 continue;
             }
@@ -247,51 +267,68 @@ async fn run_backup(
         };
         match event {
             Event::Started { job, dir } => {
-                println!("[{}] → {}", name(job), dir.display());
+                meter.out(&format!("[{}] → {}", name(job), dir.display()));
+                if let Some(slot) = running.get_mut(job) {
+                    *slot = Some(Dump::new());
+                }
                 if let Some(slot) = dirs.get_mut(job) {
                     *slot = Some(dir);
                 }
             }
             Event::Log { job, message } if message.starts_with('!') => {
-                eprintln!("[{}] {message}", name(job))
+                meter.err(&format!("[{}] {message}", name(job)))
             }
-            Event::Log { job, message } => println!("[{}] {message}", name(job)),
-            Event::Progress { .. } | Event::File { .. } => {}
+            Event::Log { job, message } => meter.out(&format!("[{}] {message}", name(job))),
+            Event::Progress { job, bytes } => {
+                if let Some(Some(dump)) = running.get_mut(job) {
+                    dump.bytes = bytes;
+                }
+            }
+            Event::File { job, name } => {
+                if let Some(Some(dump)) = running.get_mut(job) {
+                    dump.file = name;
+                }
+            }
             Event::Done { job, result } => {
                 done += 1;
+                if let Some(slot) = running.get_mut(job) {
+                    *slot = None;
+                }
                 match result {
                     Ok(outcome) if outcome.warnings.is_empty() => {
+                        summary.sizes.push((name(job).to_string(), outcome.bytes));
                         ok_jobs.push(job);
                         uploadable.push(job);
-                        println!(
+                        meter.out(&format!(
                             "[{}] ✓ ok, {}",
                             name(job),
                             backup::human_bytes(outcome.bytes)
-                        )
+                        ))
                     }
                     Ok(outcome) => {
                         partial += 1;
+                        summary.sizes.push((name(job).to_string(), outcome.bytes));
                         uploadable.push(job);
                         summary.lines.push(format!(
                             "{}: partial, {}",
                             name(job),
                             outcome.warnings.join("; ")
                         ));
-                        eprintln!(
+                        meter.err(&format!(
                             "[{}] ! partial, {}",
                             name(job),
                             backup::human_bytes(outcome.bytes)
-                        );
+                        ));
                     }
                     Err(Failure::Cancelled) => {
                         cancelled += 1;
                         summary.lines.push(format!("{}: cancelled", name(job)));
-                        eprintln!("[{}] ⊘ cancelled", name(job));
+                        meter.err(&format!("[{}] ⊘ cancelled", name(job)));
                     }
                     Err(e) => {
                         failed += 1;
                         summary.lines.push(format!("{}: failed, {e}", name(job)));
-                        eprintln!("[{}] ✗ failed: {e}", name(job));
+                        meter.err(&format!("[{}] ✗ failed: {e}", name(job)));
                     }
                 }
             }
@@ -302,10 +339,20 @@ async fn run_backup(
         }
     }
 
+    meter.clear();
+
     summary.ok = ok_jobs.len();
     summary.failed = failed;
     summary.partial = partial;
     summary.cancelled = cancelled;
+    summary.backup_time = started.elapsed();
+    if interrupt_seen && !offsite.is_empty() && !uploadable.is_empty() {
+        eprintln!("[offsite] ✗ skipped: interrupted, the finished backups are only local");
+        summary.failed += 1;
+        summary
+            .lines
+            .push("off-site copy skipped: interrupted, the finished backups are only local".into());
+    }
     if let Err(e) = task.await {
         bail!("backup task crashed: {e}");
     }
@@ -371,20 +418,51 @@ async fn run_backup(
             Some(docker.clone())
         };
         if let Some(uploader) = uploader.filter(|_| !uploads.is_empty()) {
-            for target in offsite {
-                let log = |m: String| {
-                    if m.starts_with('!') {
-                        eprintln!("[offsite] {m}");
-                    } else {
-                        println!("[offsite] {m}");
+            for (i, target) in offsite.iter().enumerate() {
+                let started = Instant::now();
+                let uploaded = Cell::new(0);
+                let report = |r: offsite::Report| match r {
+                    offsite::Report::Line(m) if m.starts_with('!') => {
+                        meter.err(&format!("[offsite] {m}"))
                     }
+                    offsite::Report::Line(m) => meter.out(&format!("[offsite] {m}")),
+                    offsite::Report::Uploaded(m) => {
+                        uploaded.set(uploaded.get() + 1);
+                        meter.out(&format!("[offsite] {m}"));
+                    }
+                    offsite::Report::Progress(m) => meter.update(&format!("[offsite] {m}")),
                 };
-                if let Err(e) = offsite::upload(&uploader, target, &dest, &uploads, log).await {
-                    eprintln!("[offsite] ✗ {}: {e:#}", target.name);
-                    summary.failed += 1;
-                    summary
-                        .lines
-                        .push(format!("offsite {}: {e:#}", target.name));
+                let result = tokio::select! {
+                    result = offsite::upload(&uploader, target, &dest, &uploads, report) => Some(result),
+                    _ = interrupt.recv() => None,
+                    _ = terminate.recv() => None,
+                };
+                summary.copies.push(notify::Copy {
+                    target: target.name.clone(),
+                    done: uploaded.get(),
+                    total: uploads.len(),
+                    time: started.elapsed(),
+                });
+                let interrupted = result.is_none();
+                let error = match result {
+                    Some(Ok(())) => continue,
+                    Some(Err(e)) => format!("{e:#}"),
+                    None => "interrupted, the copy there is incomplete, the local backups are kept"
+                        .to_string(),
+                };
+                meter.err(&format!("[offsite] ✗ {}: {error}", target.name));
+                summary.failed += 1;
+                summary
+                    .lines
+                    .push(format!("offsite {}: {error}", target.name));
+                if interrupted {
+                    remove_helpers(&uploader).await;
+                    for skipped in &offsite[i + 1..] {
+                        summary
+                            .lines
+                            .push(format!("offsite {}: not attempted", skipped.name));
+                    }
+                    break;
                 }
             }
         }
@@ -471,7 +549,7 @@ fn verify_paths(paths: &[&String], latest: bool) -> anyhow::Result<usize> {
                 bad += 1;
                 eprintln!("✗ {}", dir.display());
                 for problem in &report.problems {
-                    eprintln!("    {problem}");
+                    eprintln!("    {}", one_line(problem));
                 }
             }
         }
@@ -486,9 +564,137 @@ fn verify_paths(paths: &[&String], latest: bool) -> anyhow::Result<usize> {
     Ok(checked)
 }
 
+/// Docker may be the thing that hangs, so do not wait for it forever.
+async fn remove_helpers(client: &Docker) {
+    let work = backup::helper::remove_own_helpers(client);
+    if tokio::time::timeout(Duration::from_secs(15), work)
+        .await
+        .is_err()
+    {
+        eprintln!("! Docker does not answer, the next run removes the helper container");
+    }
+}
+
+/// Names from a backup may come from someone else: no escape codes or extra lines.
+fn one_line(text: &str) -> String {
+    backup::strip_control(text).replace('\n', " ")
+}
+
 async fn stop_now(docker: &Docker) -> ! {
     eprintln!("stopping now: removing helper containers, unfinished folders stay as *.partial");
-    backup::helper::remove_own_helpers(docker).await;
+    remove_helpers(docker).await;
+    std::process::exit(130);
+}
+
+pub(crate) const DOWNLOAD_USAGE: &str = "usage: dockvault download [--from <target>] --list\n       dockvault download [--from <target>] --dest <dir> <backup name>";
+
+#[derive(Debug, PartialEq)]
+enum DownloadAction {
+    List,
+    Get { name: String, dest: PathBuf },
+}
+
+#[derive(Debug, PartialEq)]
+struct DownloadArgs {
+    from: Option<String>,
+    action: DownloadAction,
+}
+
+fn parse_download(args: &[String]) -> anyhow::Result<DownloadArgs> {
+    let mut from = None;
+    let mut dest = None;
+    let mut name = None;
+    let mut list = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--from" => from = Some(iter.next().context(DOWNLOAD_USAGE)?.clone()),
+            "--dest" => dest = Some(PathBuf::from(iter.next().context(DOWNLOAD_USAGE)?)),
+            "--list" => list = true,
+            flag if flag.starts_with("--") => bail!("unknown option `{flag}`\n{DOWNLOAD_USAGE}"),
+            value if name.is_none() => name = Some(value.to_string()),
+            _ => bail!(DOWNLOAD_USAGE),
+        }
+    }
+    let action = match (list, name, dest) {
+        (true, None, None) => DownloadAction::List,
+        (false, Some(name), Some(dest)) => DownloadAction::Get { name, dest },
+        _ => bail!(DOWNLOAD_USAGE),
+    };
+    Ok(DownloadArgs { from, action })
+}
+
+fn pick_target<'a>(
+    targets: &'a [crate::config::OffsiteTarget],
+    from: Option<&str>,
+) -> anyhow::Result<&'a crate::config::OffsiteTarget> {
+    let names = || {
+        let names: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
+        names.join(", ")
+    };
+    match (from, targets) {
+        (_, []) => bail!("no [[offsite]] target in the config"),
+        (Some(name), _) => targets
+            .iter()
+            .find(|t| t.name == name)
+            .with_context(|| format!("no [[offsite]] target `{name}`, there are: {}", names())),
+        (None, [only]) => Ok(only),
+        (None, _) => bail!("several [[offsite]] targets, add --from <{}>", names()),
+    }
+}
+
+pub(crate) async fn download(args: &[String]) -> anyhow::Result<()> {
+    let args = parse_download(args)?;
+    let config = crate::config::load()?;
+    let target = pick_target(&config.offsite, args.from.as_deref())?;
+    let client = crate::target::local().await?;
+    let meter = Meter::new();
+    let report = |r: offsite::Report| match r {
+        offsite::Report::Line(m) | offsite::Report::Uploaded(m) => meter.err(&m),
+        offsite::Report::Progress(m) => meter.update(&m),
+    };
+    let work = async {
+        match &args.action {
+            DownloadAction::List => {
+                let names = offsite::list(&client, target, report).await?;
+                if names.is_empty() {
+                    bail!(
+                        "no finished backups found on {} (check bucket, path and the encryption password)",
+                        target.name
+                    );
+                }
+                let mut stdout = std::io::stdout().lock();
+                for name in names {
+                    // a closed pipe (`--list | head -1`) is not an error
+                    if writeln!(stdout, "{}", one_line(&name)).is_err() {
+                        break;
+                    }
+                }
+            }
+            DownloadAction::Get { name, dest } => {
+                let dest = std::path::absolute(dest).context("bad --dest")?;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&dest)
+                    .with_context(|| format!("cannot create {}", dest.display()))?;
+                let dir = offsite::download(&client, target, name, &dest, report).await?;
+                meter.out(&format!("✓ downloaded and verified: {}", dir.display()));
+                println!("next: dockvault test-restore {}", dir.display());
+            }
+        }
+        Ok(())
+    };
+    let mut terminate = tokio::signal::unix::signal(SignalKind::terminate())
+        .context("cannot listen for SIGTERM")?;
+    tokio::select! {
+        result = work => return result,
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate.recv() => {}
+    }
+    meter.err("interrupted, run the same command again to continue");
+    remove_helpers(&client).await;
+    // a normal return would wait for a running verification
     std::process::exit(130);
 }
 
@@ -498,7 +704,7 @@ pub(crate) const TEST_RESTORE_USAGE: &str =
     "usage: dockvault test-restore [--latest] <backup folder or destination>...";
 
 fn confirm(question: &str) -> bool {
-    use std::io::{BufRead, IsTerminal, Write};
+    use std::io::{BufRead, IsTerminal};
     if !std::io::stdin().is_terminal() {
         return false;
     }
@@ -528,7 +734,7 @@ pub(crate) async fn restore(client: Docker, args: &[String]) -> anyhow::Result<(
     let manifest = backup::verify::read_manifest(&dir)?;
     let container = into.unwrap_or_else(|| manifest.container.clone());
     for line in backup::restore::describe(&dir, &manifest, &container) {
-        println!("{line}");
+        println!("{}", one_line(&line));
     }
     if !yes && !confirm("This overwrites live data. Continue?") {
         bail!("not restored: confirm interactively or pass --yes");
@@ -645,6 +851,55 @@ mod tests {
         assert!(parse_args(&args(&["--dest", "/b", "--force", "db"])).is_err());
         assert!(parse_args(&args(&["--dest", "/b", "--keep-days", "week", "db"])).is_err());
         assert!(parse_args(&args(&["--dest", "/b", "--keep-days", "-1", "db"])).is_err());
+    }
+
+    #[test]
+    fn download_needs_list_or_name_with_dest() {
+        let parsed = parse_download(&args(&["--dest", "/r", "a_backup_x"])).unwrap();
+        let get = DownloadAction::Get {
+            name: "a_backup_x".into(),
+            dest: "/r".into(),
+        };
+        assert_eq!(parsed.action, get);
+        assert!(parse_download(&args(&["--list", "--from", "aws"])).is_ok());
+        for bad in [
+            &[][..],
+            &["a_backup_x"],
+            &["--dest", "/r"],
+            &["--list", "a_backup_x"],
+            &["--list", "--dest", "/r", "a_backup_x"],
+            &["--dest", "/r", "a", "b"],
+            &["--force"],
+            &["--list", "--from"],
+            &["a", "--dest"],
+        ] {
+            assert!(parse_download(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn target_is_never_guessed() {
+        let target = |name: &str| crate::config::OffsiteTarget {
+            name: name.into(),
+            path: String::new(),
+            keep_days: None,
+            encrypt_password_file: None,
+            kind: crate::config::OffsiteKind::Rclone {
+                remote: "r:".into(),
+                config_file: None,
+            },
+        };
+        let two = [target("aws"), target("nas")];
+        assert!(pick_target(&[], None).is_err());
+        assert_eq!(pick_target(&two[..1], None).unwrap().name, "aws");
+        assert!(pick_target(&two, None).is_err());
+        assert_eq!(pick_target(&two, Some("nas")).unwrap().name, "nas");
+        assert!(pick_target(&two, Some("nope")).is_err());
+    }
+
+    #[test]
+    fn backup_names_cannot_control_the_terminal() {
+        assert_eq!(one_line("a\u{1b}[2J\nb"), "a [2J b");
     }
 
     #[test]

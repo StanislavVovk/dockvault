@@ -117,6 +117,9 @@ pub(crate) fn data_bind(source: &str) -> bool {
     let trimmed = source.trim_end_matches('/');
     let trimmed = if trimmed.is_empty() { "/" } else { trimmed };
     path.is_absolute()
+        && !path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
         && !SYSTEM_PATHS.contains(&trimmed)
         && !["/proc/", "/sys/", "/dev/", "/run/", "/var/run/", "/etc/"]
             .iter()
@@ -779,6 +782,16 @@ mod tests {
     fn strip_control_removes_escapes() {
         assert_eq!(strip_control("a\x1b[2Jb"), "a [2Jb");
         assert_eq!(strip_control("line1\nline2"), "line1\nline2");
+    }
+
+    #[test]
+    fn data_bind_refuses_system_folders() {
+        let dir = std::env::temp_dir();
+        let dir = dir.to_str().unwrap();
+        assert!(data_bind(dir));
+        assert!(!data_bind("/etc"));
+        assert!(!data_bind(&format!("{dir}/../etc")));
+        assert!(!data_bind("tmp"));
     }
 
     #[test]
