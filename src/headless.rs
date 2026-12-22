@@ -426,6 +426,11 @@ fn split_flags<'a>(
     Ok((flags, paths))
 }
 
+pub(crate) fn print_version() -> anyhow::Result<()> {
+    println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    Ok(())
+}
+
 pub(crate) async fn verify(args: &[String]) -> anyhow::Result<()> {
     let (flags, paths) = split_flags(args, &["--latest", "--notify"], VERIFY_USAGE)?;
     let latest = flags.contains(&"--latest");
