@@ -23,6 +23,10 @@ async fn main() -> anyhow::Result<()> {
         return headless::verify(&args[1..]).await;
     }
 
+    if args.first().map(String::as_str) == Some("--version") {
+        return headless::print_version();
+    }
+
     let client = target::connect(host.as_deref()).await?;
 
     let status = check_health(&client).await?;

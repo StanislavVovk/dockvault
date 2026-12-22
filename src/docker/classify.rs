@@ -24,9 +24,8 @@ fn detect_origin(labels: &HashMap<String, String>) -> Origin {
 
 fn detect_engine(base: &str) -> Option<Engine> {
     match base {
-        "postgres" | "postgis" | "timescaledb" | "timescaledb-ha" | "postgresql" | "pgvector" => {
-            Some(Engine::Postgres)
-        }
+        "postgres" | "postgis" | "timescaledb" | "timescaledb-ha" | "postgresql" | "pgvector"
+        | "citus" => Some(Engine::Postgres),
         "mysql" | "mysql-server" | "mariadb" | "percona-server" => Some(Engine::MySql),
         "mongo" | "mongodb" | "mongodb-community-server" => Some(Engine::MongoDb),
         "redis" | "valkey" | "redis-stack" | "redis-stack-server" | "keydb" => Some(Engine::Redis),
@@ -153,6 +152,7 @@ mod tests {
     #[test]
     fn detect_engine_knows_data_images() {
         assert_eq!(detect_engine("postgres"), Some(Engine::Postgres));
+        assert_eq!(detect_engine("citus"), Some(Engine::Postgres));
         assert_eq!(detect_engine("mariadb"), Some(Engine::MySql));
         assert_eq!(detect_engine("minio"), Some(Engine::MinIo));
         assert_eq!(detect_engine("nginx"), None);
@@ -161,6 +161,11 @@ mod tests {
             detect_engine(image_base("pgvector/pgvector:pg16")),
             Some(Engine::Postgres)
         );
+        assert_eq!(
+            detect_engine(image_base("citusdata/citus:12.1")),
+            Some(Engine::Postgres)
+        );
+        assert_eq!(detect_engine(image_base("dpage/pgadmin4")), None);
         assert_eq!(
             detect_engine(image_base("redis/redis-stack-server:7")),
             Some(Engine::Redis)

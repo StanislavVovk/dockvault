@@ -126,6 +126,7 @@ dockvault restore [--into <container>] [--with-users] [--yes] <backup folder>
 - `--keep-days N` removes old backups, see [Retention](#retention).
 - `SIGINT` and `SIGTERM` cancel cleanly: the running dump stops, unfinished files and helper
   containers are removed, and the manifest is marked `cancelled`.
+- `dockvault --version` prints the version.
 
 Exit code `0` means every service was backed up completely. Anything skipped, failed, partial or
 cancelled gives exit code `1` and a summary such as `2 ok, 0 failed, 1 partial, 1 skipped`.
@@ -274,7 +275,7 @@ in the process list.
 
 | Kind | Detected from | Backup | Credentials |
 |---|---|---|---|
-| **Postgres** | images `postgres`, `postgis`, `pgvector`, `timescaledb(-ha)`, `postgresql` | `globals.sql.gz` (roles, `pg_dumpall --globals-only`) + one `pg_dump -Fc` file per database | `POSTGRES_USER` (default `postgres`), `POSTGRES_PASSWORD` or `POSTGRES_PASSWORD_FILE`; without a password the local socket is used |
+| **Postgres** | images `postgres`, `postgis`, `pgvector`, `timescaledb(-ha)`, `postgresql`, `citus` | `globals.sql.gz` (roles, `pg_dumpall --globals-only`) + one `pg_dump -Fc` file per database | `POSTGRES_USER` (default `postgres`), `POSTGRES_PASSWORD` or `POSTGRES_PASSWORD_FILE`; without a password the local socket is used |
 | **MySQL / MariaDB** | images `mysql`, `mariadb`, `percona-server`, `mysql-server` | one `.sql.gz` per database (`--single-transaction --routines --triggers --events`), plus `users.sql.gz` (users and grants) on MariaDB | `MARIADB_ROOT_PASSWORD` / `MYSQL_ROOT_PASSWORD` (or `*_FILE`), else `MYSQL_USER` + `MYSQL_PASSWORD`; `mariadb-dump` or `mysqldump`, whichever the image has |
 | **MongoDB** | images `mongo`, `mongodb`, `mongodb-community-server` | `dump.archive.gz`: `mongodump --archive` of all databases | `MONGO_INITDB_ROOT_USERNAME` / `MONGO_INITDB_ROOT_PASSWORD` (or `*_FILE`); the password goes to mongodump through a pipe, never in the command line |
 | **Redis / Valkey / KeyDB** | images `redis`, `valkey`, `keydb`, `redis-stack(-server)` | `dump.rdb.gz`: a fresh `BGSAVE` snapshot, copied after it finished | `REDIS_PASSWORD` (or `VALKEY_` / `KEYDB_`, or `*_FILE`) via `REDISCLI_AUTH` |
